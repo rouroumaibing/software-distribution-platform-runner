@@ -6,7 +6,7 @@
 管理命令入口为本仓 `Makefile`（`make <target>`，`make help` 可列出全部）；服务启停、清理的底层实现见 `hack/svc.sh`。**本仓自包含：所有命令只依赖仓内脚本（`hack/svc.sh`、`build/runner/build.sh`），不依赖仓库外的任何脚本。** 打包/部署形态说明：
 
 - **构建产物统一落在 `output/` 下**（`make build` 的 `output/bin/runner`、`make package` 的 `output/{charts,images}/` 与交付包），清理即一条 `rm -rf output`；
-- `package` 产物（交付包）默认版本 `v0.0.1`；
+- `package` 产物（交付包）默认版本 `26.12.0`、架构 `amd64`（命名规范见 docs 仓 `shared/VERSIONING.md`）；
 - **起服务**：`make start-dev`（后台运行，pid 文件 + 进程组管理）→ `make stop-dev`；产出镜像 / 交付包用 `make package`；
 - controller-gen 生成文件（`api/v1alpha1/zz_generated.deepcopy.go`、`config/crd/bases/*.yaml`）属构建/打包输入，**clean 不删、保留**；chart 的 `build/runner/charts/software-distribution-platform-runner/crds/*.yaml` 是这些生成物的部署副本，变更 API 类型后用 `make sync-crds` 同步、`make check-crds` 校验一致性。`config/rbac/` 目录当前仅存 `.gitkeep`（无 RBAC 清单，集群侧 RBAC 实际由 chart 承担），同样保留；同一规则的还有 hub 的 swaggo docs（`docs/{docs.go,swagger.json,swagger.yaml}`：已入库、clean 默认保留，见 hub README「swaggo API 文档」）。
 - **外部主机部署形态**：集群外 runner 目标机自举走 `deploy/cloud-init-runner.yaml.tpl`（cloud-init 模板，由装机管线渲染 `join-bundle` 数据后注入 userdata）；设计/行为规格见 docs 仓 [`runner/features/target-bootstrap.md`](https://github.com/rouroumaibing/software-distribution-platform-docs/blob/main/runner/features/target-bootstrap.md)（权威决策见 [`shared/ADR-0002-runner-install-bootstrap.md`](https://github.com/rouroumaibing/software-distribution-platform-docs/blob/main/shared/ADR-0002-runner-install-bootstrap.md)）。
@@ -14,7 +14,7 @@
 | make target | 作用 |
 | --- | --- |
 | `make build` | 编译二进制到 `output/bin/runner`（`go build ./cmd/runner`） |
-| `make package` | 组件打包：交叉编译 → 运行时镜像 + docker save + charts → 交付包 `output/software-distribution-platform-runner-<version>.tar.gz`（`build/runner/build.sh`） |
+| `make package` | 组件打包：交叉编译 → 运行时镜像 + docker save + charts → 交付包 `output/runner_<version>_<arch>_<北京时间秒级时间戳>.tar.gz`（如 `runner_26.12.0_amd64_20261130164426.tar.gz`；默认 x86，`make package VERSION=<v> ARCH=arm64` 或 `build/runner/build.sh [version] [--amd64|--arm64]` 指定架构） |
 | `make sync-crds` | 把 `config/crd/bases/*.yaml` 复制到 chart 的 `crds/`，变更 API 类型后执行 |
 | `make check-crds` | 校验 chart CRD 副本与生成物逐字一致，漂移则返回非零 |
 | `make start-dev` | 启动本地开发服务（`hack/svc.sh start`：pid 文件 + 进程组管理，启动前自动清理旧实例；`go run ./cmd/runner`） |

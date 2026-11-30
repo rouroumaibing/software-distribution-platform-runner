@@ -63,7 +63,7 @@ build:
 	go build -o $(BIN) ./cmd/$(APP)
 
 package:
-	bash build/$(APP)/build.sh
+	bash build/$(APP)/build.sh $(VERSION) $(ARCH:%=--%)
 
 start-dev:
 	@bash hack/svc.sh start
