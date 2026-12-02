@@ -37,9 +37,11 @@ const (
 	//
 	// STATUS #22①：默认镜像入 harbor。项目内统一用扁平命名
 	// `harbor.sdpworkflow.com/sdp/<名>:<tag>`（映射：alpine/git→git、
-	// curlimages/curl→curl、alpine/helm→helm、bitnami/kubectl→kubectl），
-	// 与平台三组件镜像（harbor.sdpworkflow.com/sdp/hub 等）同一 project。
-	// 镜像由部署脚本先 push 进 harbor；节点 containerd mirror 也指向 harbor。
+	// curlimages/curl→curl、alpine/helm→helm、kubectl→kubectl），与平台三组件镜像
+	// （harbor.sdpworkflow.com/sdp/hub 等）同一 project。备货入口 =
+	// env 仓 prod-deplyment/stock-images.sh --only job-images（上游映射同源固化；
+	// kubectl 原 bitnami/kubectl:1.30 上游已随 bitnami 归档 404，缺省源
+	// bitnamilegacy/kubectl:1.30，官方替代 registry.k8s.io/kubectl）。
 	// 离线/受限 registry 环境仍可用 SDP_JOB_IMAGE_* 覆盖（G-7 语义不变）。
 	DefaultGitImage      = "harbor.sdpworkflow.com/sdp/git:2.45.2"
 	DefaultArtifactImage = "harbor.sdpworkflow.com/sdp/curl:8.8.0" // G-6：consume 需要 curl + sh
