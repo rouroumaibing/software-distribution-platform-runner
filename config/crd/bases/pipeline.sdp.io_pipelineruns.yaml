@@ -81,6 +81,13 @@ spec:
                 type: string
               projectID:
                 type: string
+              hubRunID:
+                description: |-
+                  HubRunID is the hub-side pipeline_runs row ID (UUID), set by the
+                  dispatcher from ApplyPipelineRunPayload.RunID. The TaskRun controller
+                  threads it into the job env (SDP_RUN_ID) so task scripts can stream
+                  artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
+                type: string
               repo:
                 description: |-
                   Repo is the default checkout source for every script-based task in

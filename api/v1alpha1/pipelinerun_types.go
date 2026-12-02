@@ -263,6 +263,12 @@ type PipelineRunSpec struct {
 	// TriggeredBy records the hub-side user/system identity that started
 	// this run, for audit display via kubectl.
 	TriggeredBy string `json:"triggeredBy,omitempty"`
+
+	// HubRunID is the hub-side pipeline_runs row ID (UUID), set by the
+	// dispatcher from ApplyPipelineRunPayload.RunID. The TaskRun controller
+	// threads it into the job env (SDP_RUN_ID) so task scripts can stream
+	// artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
+	HubRunID string `json:"hubRunID,omitempty"`
 }
 
 // TaskRunStatusSummary is an embedded, lightweight view of a TaskRun's

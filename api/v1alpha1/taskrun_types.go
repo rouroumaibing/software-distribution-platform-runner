@@ -82,6 +82,10 @@ type TaskRunSpec struct {
 	// Privileged (G-4) runs the task container with
 	// securityContext.privileged=true (dind/cind build images).
 	Privileged bool `json:"privileged,omitempty"`
+
+	// HubRunID mirrors the owning PipelineRun's hub-side run ID; the Job
+	// builder injects it as SDP_RUN_ID for the run-scoped artifact upload.
+	HubRunID string `json:"hubRunID,omitempty"`
 }
 
 // TaskRunStatus defines the observed state of a TaskRun.

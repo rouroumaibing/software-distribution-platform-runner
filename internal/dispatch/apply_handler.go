@@ -68,6 +68,11 @@ func (h *ApplyHandler) Handle(payload json.RawMessage) error {
 		},
 		Spec: p.Spec,
 	}
+	// hub 侧 run 行 ID（SDP_RUN_ID 的源头）；TaskRun 控制器沿 PipelineRun
+	// → TaskRun → Job env 透传，任务脚本据此调 run 作用域上传端点。
+	if p.RunID != "" {
+		pr.Spec.HubRunID = p.RunID
+	}
 	if p.PublishVersion != "" {
 		pr.Annotations["sdp.io/publish-version"] = p.PublishVersion
 	}

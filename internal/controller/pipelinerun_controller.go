@@ -384,6 +384,8 @@ func buildTaskRun(pr *sdpv1alpha1.PipelineRun, task sdpv1alpha1.PipelineTaskSpec
 			// 容器 env；G-4：特权模式透传（dind/cind 构建镜像）。
 			Params:     pr.Spec.Params,
 			Privileged: task.Privileged,
+			// hub 侧 run 行 ID → Job env SDP_RUN_ID（run 作用域制品上传）。
+			HubRunID: pr.Spec.HubRunID,
 		},
 	}
 }

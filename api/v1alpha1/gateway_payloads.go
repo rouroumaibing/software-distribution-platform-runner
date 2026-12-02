@@ -37,6 +37,10 @@ type ApplyPipelineRunPayload struct {
 	Name      string          `json:"name"`
 	Namespace string          `json:"namespace"`
 	Spec      PipelineRunSpec `json:"spec"`
+	// RunID is the hub-side pipeline_runs row ID (UUID). Carried through
+	// PipelineRun/TaskRun CRs into the job env (SDP_RUN_ID) so task scripts
+	// can stream artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
+	RunID string `json:"runID,omitempty"`
 	// PublishVersion is the hub-side pipeline/publish version this run was
 	// triggered from. It's an optional, immutable marker captured by the
 	// ApplyHandler as a snapshot annotation so the exact stage/task

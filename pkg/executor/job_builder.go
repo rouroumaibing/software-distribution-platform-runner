@@ -307,7 +307,16 @@ func (b *JobBuilder) mainContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 		{Name: "SDP_TASK_NAME", Value: tr.Spec.TaskName},
 		{Name: "SDP_ARTIFACT_DIR", Value: workspaceMountPath},
 		{Name: "SDP_HUB_BASE_URL", Value: b.HubBaseURL},
+		// run 作用域制品上传（object-storage-switch.md §8）：任务脚本
+		// `curl -T <file> "$SDP_HUB_BASE_URL/api/v1/runs/$SDP_RUN_ID/artifacts/<name>"`，
+		// 归属（run→pipeline→component）由 hub 从 run 行解析，脚本不带租户上下文。
+		{Name: "SDP_RUN_ID", Value: tr.Spec.HubRunID},
 	}, tr.Spec.Env...)
+	// 鉴权开启时 hub API 需要 bearer；与 consume 容器同一 token 注入点，
+	// auth 关闭时为空、脚本侧 [ -n ] 分支自然跳过。
+	if b.HubAPIToken != "" {
+		env = append(env, corev1.EnvVar{Name: "SDP_HUB_TOKEN", Value: b.HubAPIToken})
+	}
 	env = append(env, paramsToEnv(tr.Spec.Params)...)
 
 	c := corev1.Container{
