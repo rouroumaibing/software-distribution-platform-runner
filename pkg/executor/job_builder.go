@@ -39,7 +39,7 @@ const (
 	// `harbor.sdpworkflow.com/sdp/<名>:<tag>`（映射：alpine/git→git、
 	// curlimages/curl→curl、alpine/helm→helm、kubectl→kubectl），与平台三组件镜像
 	// （harbor.sdpworkflow.com/sdp/hub 等）同一 project。备货入口 =
-	// env 仓 prod-deplyment/stock-images.sh --only job-images（上游映射同源固化；
+	// hub 仓 scripts/sdp-node-ops.sh stock --only job-images（上游映射同源固化；
 	// kubectl 原 bitnami/kubectl:1.30 上游已随 bitnami 归档 404，缺省源
 	// bitnamilegacy/kubectl:1.30，官方替代 registry.k8s.io/kubectl）。
 	// 离线/受限 registry 环境仍可用 SDP_JOB_IMAGE_* 覆盖（G-7 语义不变）。
