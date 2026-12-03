@@ -48,7 +48,11 @@ jobImages:
   git: alpine/git:2.45.2
   artifact: curlimages/curl:8.8.0
   helm: alpine/helm:3.14.4
-  kubectl: bitnami/kubectl:1.30
+  # 禁止换成 registry.k8s.io/kubectl 官方镜像：该镜像无 shell（实测 exec "sh" not
+  # found，entrypoint=/bin/kubectl），而 Job 消费命令是 sh -c 包装（manifest release
+  # 与自升级 Job 均依赖），切官方镜像会直接翻车；bitnamilegacy/kubectl 与备货
+  # 缺省源（sdp-node-ops.sh KUBECTL_SOURCE）同源。
+  kubectl: bitnamilegacy/kubectl:1.30
 
 # 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：hub 派发 upgrade op 时，runner
 # 在自身命名空间创建「kubectl set image + rollout status」Job 自我替换，终态由

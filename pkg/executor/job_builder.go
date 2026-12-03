@@ -41,7 +41,8 @@ const (
 	// （harbor.sdpworkflow.com/sdp/hub 等）同一 project。备货入口 =
 	// hub 仓 scripts/sdp-node-ops.sh stock --only job-images（上游映射同源固化；
 	// kubectl 原 bitnami/kubectl:1.30 上游已随 bitnami 归档 404，缺省源
-	// bitnamilegacy/kubectl:1.30，官方替代 registry.k8s.io/kubectl）。
+	// bitnamilegacy/kubectl:1.30；官方 registry.k8s.io/kubectl 无 shell
+	// （entrypoint=/bin/kubectl），而本 Job 的命令是 sh -c 包装，不可直接改用）。
 	// 离线/受限 registry 环境仍可用 SDP_JOB_IMAGE_* 覆盖（G-7 语义不变）。
 	DefaultGitImage      = "harbor.sdpworkflow.com/sdp/git:2.45.2"
 	DefaultArtifactImage = "harbor.sdpworkflow.com/sdp/curl:8.8.0" // G-6：consume 需要 curl + sh
