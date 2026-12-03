@@ -65,6 +65,11 @@ function prepare_go_mod(){
 }
 
 function prepare_build_file(){
+    # output/ 双语义：根目录 {短名}_{版本}_{架构}_{时间戳}.tar.gz = 不可变交付物
+    # （累积保留，消费端按包指纹引用）；staging/charts/images = 本次构建工作区，
+    # 开始即清——cp -rf 只覆盖不删除，带 buildStamp 的中间产物文件名每次不同，
+    # 不清则无界累积，且上次中断的残留会让「本次构建是否产出」不可判读
+    rm -rf "${OUTPUTDIR}/staging" "${OUTPUTDIR}/charts" "${OUTPUTDIR}/images"
     mkdir -p "${OUTPUTDIR}"
     cp -rf "${PROJECT_ROOT}/build/runner/charts" "${OUTPUTDIR}/"
     cp -rf "${PROJECT_ROOT}/build/runner/images" "${OUTPUTDIR}/"
