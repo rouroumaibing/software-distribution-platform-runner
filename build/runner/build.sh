@@ -106,6 +106,9 @@ function resolve_pkg_identity(){
     # 版本身份 = SemVer 字符串；制品身份 = 完整交付包名（含架构与秒级时间戳）
     # v 前缀是 git tag 约定，进入制品包名前剥掉
     pkgVersion=${version#v}
+    # 镜像 tag = 版本 + 构建时间戳（不可变 tag 契约）：同版本迭代重构建产出新 tag，
+    # 引用唯一确定内容，节点 pullPolicy=IfNotPresent 天然安全（无需 Always 强拉）
+    imageTag="${pkgVersion}.${buildStamp}"
     case "${arch}" in amd64|arm64) ;; *)
         echo "ERROR: 架构 '${arch}' 仅支持 amd64|arm64（用法: ./build.sh [version] [arch]）" >&2
         exit 1 ;;
@@ -134,9 +137,9 @@ function render_chart_version(){
         echo "ERROR: 未能在 ${vf} 解析 imageAddr 的仓库地址" >&2
         exit 1
     fi
-    sed_inplace "s#^\([[:space:]]*imageAddr:[[:space:]]*\).*#\1${repo}:${version}#" "${vf}"
+    sed_inplace "s#^\([[:space:]]*imageAddr:[[:space:]]*\).*#\1${repo}:${imageTag}#" "${vf}"
     sed_inplace "s#^version: .*#version: ${version#v}#" "${cf}"
-    echo "chart rendered: imageAddr=${repo}:${version} chartVersion=${version#v}"
+    echo "chart rendered: imageAddr=${repo}:${imageTag} chartVersion=${version#v}"
 }
 
 function build_runner(){
@@ -215,10 +218,10 @@ resolve_runtime; echo "== container runtime: ${SDP_RUNTIME} =="
 
 function build_runner_docker_image(){
     pushd "${OUTPUTDIR}/images" > /dev/null
-    echo "== build ${component}:${version} (linux/${arch}, runtime=${SDP_RUNTIME}) =="
-    sdp_build . "${component}:${version}" --platform "linux/${arch}"
-    sdp_save "${component}:${version}" "${OUTPUTDIR}/images/${component}-${version}.tar"
-    if [ -f "${OUTPUTDIR}/images/${component}-${version}.tar" ]; then
+    echo "== build ${component}:${imageTag} (linux/${arch}, runtime=${SDP_RUNTIME}) =="
+    sdp_build . "${component}:${imageTag}" --platform "linux/${arch}"
+    sdp_save "${component}:${imageTag}" "${OUTPUTDIR}/images/${component}-${imageTag}.tar"
+    if [ -f "${OUTPUTDIR}/images/${component}-${imageTag}.tar" ]; then
         echo "${component} build image successfully."
     else
         echo "${component} build image failed."
