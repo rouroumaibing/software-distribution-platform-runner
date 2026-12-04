@@ -48,15 +48,16 @@ spec:
               value: {{ .Values.target.vendor | quote }}
             - name: TARGET_REGION
               value: {{ .Values.target.region | quote }}
-            # G-7：job 默认镜像可按环境覆盖；G-6：consume 下载走 hub API。
+            # G-7：Job 镜像统一为 runner 自身镜像（工具内置，见 images/Dockerfile），
+            # values 留空即取 image.imageAddr（单一真源随不可变 tag）；可显式覆盖。
             - name: SDP_JOB_IMAGE_GIT
-              value: {{ .Values.jobImages.git }}
+              value: {{ .Values.jobImages.git | default .Values.image.imageAddr }}
             - name: SDP_JOB_IMAGE_ARTIFACT
-              value: {{ .Values.jobImages.artifact }}
+              value: {{ .Values.jobImages.artifact | default .Values.image.imageAddr }}
             - name: SDP_JOB_IMAGE_HELM
-              value: {{ .Values.jobImages.helm }}
+              value: {{ .Values.jobImages.helm | default .Values.image.imageAddr }}
             - name: SDP_JOB_IMAGE_KUBECTL
-              value: {{ .Values.jobImages.kubectl }}
+              value: {{ .Values.jobImages.kubectl | default .Values.image.imageAddr }}
             - name: SDP_HUB_BASE_URL
               value: {{ .Values.hub.apiBaseUrl }}
             - name: SDP_HUB_API_TOKEN
@@ -79,6 +80,9 @@ spec:
               value: sdp-runner
             - name: SDP_RUNNER_IMAGE
               value: {{ .Values.image.imageAddr | splitList ":" | first }}
+            # 自升级 Job 用 runner 自身镜像（kubectl 内置）
+            - name: SDP_UPGRADE_KUBECTL_IMAGE
+              value: {{ .Values.image.imageAddr }}
 {{- else }}
             - name: SDP_UPGRADE_DISABLED
               value: "true"

@@ -43,16 +43,14 @@ target:
   vendor: kind
   region: local
 
-# G-7：执行 Job 的四个默认镜像可按环境覆盖（受限 registry 换成私有 mirror 即可）。
+# G-7：Job 镜像统一为 runner 自身镜像（ubuntu 基座 + 内置 shell/kubectl/helm/git/
+# curl，见 images/Dockerfile）——以下留空时模板 default 取 image.imageAddr（单一
+# 真源，随不可变 tag 走，目标集群零拉取）；特殊环境仍可显式覆盖为任意镜像。
 jobImages:
-  git: alpine/git:2.45.2
-  artifact: curlimages/curl:8.8.0
-  helm: alpine/helm:3.14.4
-  # 禁止换成 registry.k8s.io/kubectl 官方镜像：该镜像无 shell（实测 exec "sh" not
-  # found，entrypoint=/bin/kubectl），而 Job 消费命令是 sh -c 包装（manifest release
-  # 与自升级 Job 均依赖），切官方镜像会直接翻车；bitnamilegacy/kubectl 与备货
-  # 缺省源（sdp-node-ops.sh KUBECTL_SOURCE）同源。
-  kubectl: bitnamilegacy/kubectl:1.30
+  git: ""
+  artifact: ""
+  helm: ""
+  kubectl: ""
 
 # 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：hub 派发 upgrade op 时，runner
 # 在自身命名空间创建「kubectl set image + rollout status」Job 自我替换，终态由
