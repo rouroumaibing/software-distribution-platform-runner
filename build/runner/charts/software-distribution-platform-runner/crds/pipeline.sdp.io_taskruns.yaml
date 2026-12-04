@@ -255,6 +255,11 @@ spec:
                 type: array
               image:
                 type: string
+              hubRunID:
+                description: |-
+                  HubRunID mirrors the owning PipelineRun's hub-side run ID; the Job
+                  builder injects it as SDP_RUN_ID for the run-scoped artifact upload.
+                type: string
               namespace:
                 type: string
               params:
