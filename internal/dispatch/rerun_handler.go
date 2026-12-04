@@ -76,7 +76,7 @@ func (h *RerunHandler) Handle(payload json.RawMessage) error {
 		return err
 	}
 
-	downstream := DownstreamTasks(pr.Spec.Tasks, tr.Spec.TaskName)
+	downstream := DependentsOf(pr.Spec.Tasks, tr.Spec.TaskName)
 	for _, name := range downstream {
 		dt := &sdpv1alpha1.TaskRun{ObjectMeta: metav1.ObjectMeta{Name: pr.Name + "-" + name, Namespace: tr.Spec.Namespace}}
 		if err := h.Client.Delete(context.Background(), dt); err != nil && !apierrors.IsNotFound(err) {
@@ -89,10 +89,10 @@ func (h *RerunHandler) Handle(payload json.RawMessage) error {
 	return nil
 }
 
-// DownstreamTasks returns, in no particular guaranteed order, the names of
+// DependentsOf returns, in no particular guaranteed order, the names of
 // every task that (directly or transitively) depends on taskName, derived
 // from the DependsOn edges in tasks. Pure and unit-tested (C-07).
-func DownstreamTasks(tasks []sdpv1alpha1.PipelineTaskSpec, taskName string) []string {
+func DependentsOf(tasks []sdpv1alpha1.PipelineTaskSpec, taskName string) []string {
 	dependents := map[string][]string{}
 	for _, t := range tasks {
 		for _, dep := range t.DependsOn {

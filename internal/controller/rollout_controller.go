@@ -662,119 +662,158 @@ func (r *RolloutReconciler) applyDesiredAction(ctx context.Context, ro *sdpv1alp
 		by = " by " + operator
 	}
 
+	// Each intent handler mutates ro and returns (commit, err): commit=false
+	// means "nothing to persist" (applyDesiredAction returns false, nil
+	// without a status write); commit=true means commitStatus then return.
+	var (
+		commit bool
+		actErr error
+	)
 	switch intent {
 	case sdpv1alpha1.RolloutActionPause:
-		// Pause is a persistent desired state: keep Spec.DesiredAction so the
-		// hold branch keeps the rollout at its observed weight.
-		if ro.Status.Phase == sdpv1alpha1.RolloutPaused {
-			return false, nil // already applied; the hold branch owns it
-		}
-		if ro.Status.Phase == sdpv1alpha1.RolloutHealthy || ro.Status.Phase == sdpv1alpha1.RolloutDegraded {
-			// clearDesiredAction patches Spec; the API response replaces ro with the
-			// server's current Status, so set the message only after that write.
-			if specDriven {
-				if err := r.clearDesiredAction(ctx, ro); err != nil {
-					return true, err
-				}
-			}
-			ro.Status.Message = "pause ignored: rollout already " + string(ro.Status.Phase)
-			break
-		}
-		if !specDriven {
-			// Compatibility migration: record the consumed legacy command
-			// as the Spec intent. Legacy annotations stay read-only here.
-			if err := r.patchRollout(ctx, ro, func(p *sdpv1alpha1.Rollout) {
-				p.Spec.DesiredAction = sdpv1alpha1.RolloutActionPause
-				p.Spec.DesiredActionOperator = operator
-			}); err != nil {
-				return true, err
-			}
-		}
-		ro.Status.Phase = sdpv1alpha1.RolloutPaused
-		ro.Status.Message = "paused" + by
+		commit, actErr = r.applyPauseIntent(ctx, ro, specDriven, operator, by)
 	case sdpv1alpha1.RolloutActionPromote:
-		if specDriven {
-			if err := r.clearDesiredAction(ctx, ro); err != nil {
-				return true, err
-			}
-		}
-		// A promote on a rolled-back rollout would undo the rollback.
-		if ro.Annotations[sdpv1alpha1.AnnRolloutAborted] == "true" ||
-			ro.Status.Phase == sdpv1alpha1.RolloutRolledBack {
-			ro.Status.Message = "promote ignored: rollout was rolled back"
-			break
-		}
-		// Drop the legacy paused flag so the hold branch doesn't re-engage.
-		if ro.Annotations[sdpv1alpha1.AnnRolloutPaused] == "true" {
-			if err := r.patchRollout(ctx, ro, func(p *sdpv1alpha1.Rollout) {
-				delete(p.Annotations, sdpv1alpha1.AnnRolloutPaused)
-			}); err != nil {
-				return true, err
-			}
-		}
-		clearPauseTiming(ro)
-		steps := len(ro.Spec.Steps)
-		if int(ro.Status.CurrentStepIndex) >= steps {
-			ro.Status.Phase = sdpv1alpha1.RolloutHealthy
-			now := metav1.Now()
-			if ro.Status.CompletionTime == nil {
-				ro.Status.CompletionTime = &now
-			}
-			ro.Status.Message = "promoted to completion" + by
-		} else {
-			// Advance one step; pre-set the weight to the next step's target
-			// so the engine scales straight to it.
-			next := ro.Status.CurrentStepIndex + 1
-			weight := ro.Status.CurrentWeight
-			if int(next) < steps {
-				if sw := ro.Spec.Steps[next].SetWeight; sw != nil {
-					weight = *sw
-				}
-			}
-			ro.Status.CurrentStepIndex = next
-			ro.Status.CurrentWeight = weight
-			ro.Status.Phase = sdpv1alpha1.RolloutProgressing
-			ro.Status.Message = "promoted" + by
-		}
+		commit, actErr = r.applyPromoteIntent(ctx, ro, specDriven, by)
 	case sdpv1alpha1.RolloutActionRollback:
+		commit, actErr = r.applyRollbackIntent(ctx, ro, specDriven, by)
+	default:
+		commit, actErr = r.applyUnknownIntent(ctx, ro, intent, specDriven)
+	}
+	if actErr != nil {
+		return true, actErr
+	}
+	if !commit {
+		return false, nil
+	}
+	if err := r.commitStatus(ctx, ro); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// applyPauseIntent applies the pause desired action. Pause is a persistent
+// desired state: keep Spec.DesiredAction so the hold branch keeps the rollout
+// at its observed weight.
+func (r *RolloutReconciler) applyPauseIntent(ctx context.Context, ro *sdpv1alpha1.Rollout, specDriven bool, operator, by string) (bool, error) {
+	if ro.Status.Phase == sdpv1alpha1.RolloutPaused {
+		return false, nil // already applied; the hold branch owns it
+	}
+	if ro.Status.Phase == sdpv1alpha1.RolloutHealthy || ro.Status.Phase == sdpv1alpha1.RolloutDegraded {
+		// clearDesiredAction patches Spec; the API response replaces ro with the
+		// server's current Status, so set the message only after that write.
 		if specDriven {
 			if err := r.clearDesiredAction(ctx, ro); err != nil {
 				return true, err
 			}
 		}
-		clearPauseTiming(ro)
-		total := r.ensureWorkload(ctx, ro)
-		canaryDep := r.ensureCanary(ctx, ro, total)
-		r.applyDecision(ctx, ro, canary.Decision{
-			Phase:          sdpv1alpha1.RolloutRolledBack,
-			CurrentWeight:  0,
-			CanaryReplicas: 0,
-			StableReplicas: total,
-			Message:        "rolled back" + by,
-		}, canaryDep, total)
-		ro.Status.Phase = sdpv1alpha1.RolloutRolledBack
-		ro.Status.CurrentWeight = 0
-		ro.Status.CanaryReplicas = 0
-		ro.Status.StableReplicas = total
+		ro.Status.Message = "pause ignored: rollout already " + string(ro.Status.Phase)
+		return true, nil
+	}
+	if !specDriven {
+		// Compatibility migration: record the consumed legacy command
+		// as the Spec intent. Legacy annotations stay read-only here.
+		if err := r.patchRollout(ctx, ro, func(p *sdpv1alpha1.Rollout) {
+			p.Spec.DesiredAction = sdpv1alpha1.RolloutActionPause
+			p.Spec.DesiredActionOperator = operator
+		}); err != nil {
+			return true, err
+		}
+	}
+	ro.Status.Phase = sdpv1alpha1.RolloutPaused
+	ro.Status.Message = "paused" + by
+	return true, nil
+}
+
+// applyPromoteIntent advances one step (or to completion when already past
+// the last step). A promote on a rolled-back rollout would undo the rollback,
+// so it is ignored.
+func (r *RolloutReconciler) applyPromoteIntent(ctx context.Context, ro *sdpv1alpha1.Rollout, specDriven bool, by string) (bool, error) {
+	if specDriven {
+		if err := r.clearDesiredAction(ctx, ro); err != nil {
+			return true, err
+		}
+	}
+	if ro.Annotations[sdpv1alpha1.AnnRolloutAborted] == "true" ||
+		ro.Status.Phase == sdpv1alpha1.RolloutRolledBack {
+		ro.Status.Message = "promote ignored: rollout was rolled back"
+		return true, nil
+	}
+	// Drop the legacy paused flag so the hold branch doesn't re-engage.
+	if ro.Annotations[sdpv1alpha1.AnnRolloutPaused] == "true" {
+		if err := r.patchRollout(ctx, ro, func(p *sdpv1alpha1.Rollout) {
+			delete(p.Annotations, sdpv1alpha1.AnnRolloutPaused)
+		}); err != nil {
+			return true, err
+		}
+	}
+	clearPauseTiming(ro)
+	steps := len(ro.Spec.Steps)
+	if int(ro.Status.CurrentStepIndex) >= steps {
+		ro.Status.Phase = sdpv1alpha1.RolloutHealthy
 		now := metav1.Now()
 		if ro.Status.CompletionTime == nil {
 			ro.Status.CompletionTime = &now
 		}
-		ro.Status.Message = "rolled back" + by
-	default:
-		// clearDesiredAction patches Spec and replaces ro with the server's Status;
-		// set the message after that write so it is not overwritten.
-		if specDriven {
-			if err := r.clearDesiredAction(ctx, ro); err != nil {
-				return true, err
-			}
+		ro.Status.Message = "promoted to completion" + by
+		return true, nil
+	}
+	// Advance one step; pre-set the weight to the next step's target
+	// so the engine scales straight to it.
+	next := ro.Status.CurrentStepIndex + 1
+	weight := ro.Status.CurrentWeight
+	if int(next) < steps {
+		if sw := ro.Spec.Steps[next].SetWeight; sw != nil {
+			weight = *sw
 		}
-		ro.Status.Message = "ignored unknown rollout action " + string(intent)
 	}
+	ro.Status.CurrentStepIndex = next
+	ro.Status.CurrentWeight = weight
+	ro.Status.Phase = sdpv1alpha1.RolloutProgressing
+	ro.Status.Message = "promoted" + by
+	return true, nil
+}
 
-	if err := r.commitStatus(ctx, ro); err != nil {
-		return true, err
+// applyRollbackIntent pins the canary to zero weight via applyDecision and
+// marks the rollout RolledBack with a completion stamp.
+func (r *RolloutReconciler) applyRollbackIntent(ctx context.Context, ro *sdpv1alpha1.Rollout, specDriven bool, by string) (bool, error) {
+	if specDriven {
+		if err := r.clearDesiredAction(ctx, ro); err != nil {
+			return true, err
+		}
 	}
+	clearPauseTiming(ro)
+	total := r.ensureWorkload(ctx, ro)
+	canaryDep := r.ensureCanary(ctx, ro, total)
+	r.applyDecision(ctx, ro, canary.Decision{
+		Phase:          sdpv1alpha1.RolloutRolledBack,
+		CurrentWeight:  0,
+		CanaryReplicas: 0,
+		StableReplicas: total,
+		Message:        "rolled back" + by,
+	}, canaryDep, total)
+	ro.Status.Phase = sdpv1alpha1.RolloutRolledBack
+	ro.Status.CurrentWeight = 0
+	ro.Status.CanaryReplicas = 0
+	ro.Status.StableReplicas = total
+	now := metav1.Now()
+	if ro.Status.CompletionTime == nil {
+		ro.Status.CompletionTime = &now
+	}
+	ro.Status.Message = "rolled back" + by
+	return true, nil
+}
+
+// applyUnknownIntent clears a spec-driven unknown action and records why it
+// was ignored. clearDesiredAction patches Spec and replaces ro with the
+// server's Status; the message is set after that write so it is not
+// overwritten.
+func (r *RolloutReconciler) applyUnknownIntent(ctx context.Context, ro *sdpv1alpha1.Rollout, intent sdpv1alpha1.RolloutAction, specDriven bool) (bool, error) {
+	if specDriven {
+		if err := r.clearDesiredAction(ctx, ro); err != nil {
+			return true, err
+		}
+	}
+	ro.Status.Message = "ignored unknown rollout action " + string(intent)
 	return true, nil
 }
 

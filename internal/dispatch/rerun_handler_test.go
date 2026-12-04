@@ -31,7 +31,7 @@ func TestDownstreamTasksLinear(t *testing.T) {
 		mkTask("b", "s", "Parallel", "a"),
 		mkTask("c", "s", "Parallel", "b"),
 	}
-	got := DownstreamTasks(tasks, "a")
+	got := DependentsOf(tasks, "a")
 	want := map[string]bool{"b": true, "c": true}
 	if len(got) != 2 {
 		t.Fatalf("expected 2 downstream, got %v", got)
@@ -41,7 +41,7 @@ func TestDownstreamTasksLinear(t *testing.T) {
 			t.Fatalf("unexpected downstream %q", g)
 		}
 	}
-	if len(DownstreamTasks(tasks, "c")) != 0 {
+	if len(DependentsOf(tasks, "c")) != 0 {
 		t.Fatal("leaf has no downstream")
 	}
 }
@@ -53,7 +53,7 @@ func TestDownstreamTasksDiamond(t *testing.T) {
 		mkTask("c", "s", "Parallel", "a"),
 		mkTask("d", "s", "Parallel", "b", "c"),
 	}
-	got := DownstreamTasks(tasks, "a")
+	got := DependentsOf(tasks, "a")
 	if len(got) != 3 {
 		t.Fatalf("expected 3 downstream in diamond, got %v", got)
 	}
