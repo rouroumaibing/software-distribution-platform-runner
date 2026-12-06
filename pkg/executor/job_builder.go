@@ -18,6 +18,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sdpv1alpha1 "github.com/rouroumaibing/software-distribution-platform-runner/api/v1alpha1"
@@ -82,14 +83,64 @@ type JobBuilder struct {
 	// mount it with SSL_CERT_FILE so curl-based hub calls trust the
 	// self-signed backend. Empty (real PKI): no mount, system trust pool.
 	HubCABundle string
+	// HardenTaskContainers (O-31): non-privileged task/init containers get a
+	// default SecurityContext (seccomp RuntimeDefault, no privilege
+	// escalation, ALL capabilities dropped except NET_BIND_SERVICE).
+	// Privileged containers keep the bare privileged=true context (G-4
+	// dind/cind builds). Wired from SDP_TASK_HARDEN (default on).
+	HardenTaskContainers bool
+	// DefaultTaskResources (O-31): platform-default requests/limits applied
+	// when a TaskRun spec leaves them unset — without this a single task can
+	// starve the whole node. Spec-provided values always win; nil disables.
+	// Wired from SDP_TASK_*_REQUEST / SDP_TASK_*_LIMIT via
+	// ParseDefaultTaskResources.
+	DefaultTaskResources *corev1.ResourceRequirements
+}
+
+// ParseDefaultTaskResources builds the platform-default task Resources from
+// runner env values. Empty or unparsable quantities are skipped (that
+// request/limit stays absent rather than zeroing the container out), so a
+// bad env value degrades to "no default" instead of a broken Job.
+func ParseDefaultTaskResources(cpuReq, memReq, cpuLimit, memLimit string) *corev1.ResourceRequirements {
+	req, err1 := parseQuantityPair(cpuReq, memReq)
+	lim, err2 := parseQuantityPair(cpuLimit, memLimit)
+	if err1 != nil || (len(req) == 0 && err2 != nil && len(lim) == 0) {
+		return nil
+	}
+	if len(req) == 0 && len(lim) == 0 {
+		return nil
+	}
+	return &corev1.ResourceRequirements{Requests: req, Limits: lim}
+}
+
+func parseQuantityPair(cpu, mem string) (corev1.ResourceList, error) {
+	out := corev1.ResourceList{}
+	for name, v := range map[corev1.ResourceName]string{
+		corev1.ResourceCPU:    cpu,
+		corev1.ResourceMemory: mem,
+	} {
+		if v == "" {
+			continue
+		}
+		q, err := resource.ParseQuantity(v)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = q
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func NewJobBuilder() *JobBuilder {
 	return &JobBuilder{
-		GitImage:      DefaultGitImage,
-		ArtifactImage: DefaultArtifactImage,
-		HelmImage:     DefaultHelmImage,
-		KubectlImage:  DefaultKubectlImage,
+		GitImage:             DefaultGitImage,
+		ArtifactImage:        DefaultArtifactImage,
+		HelmImage:            DefaultHelmImage,
+		KubectlImage:         DefaultKubectlImage,
+		HardenTaskContainers: true,
 	}
 }
 
@@ -154,6 +205,15 @@ func (b *JobBuilder) Build(tr *sdpv1alpha1.TaskRun) *batchv1.Job {
 		main.VolumeMounts = append(main.VolumeMounts, caMount)
 		main.Env = append(main.Env, caEnv)
 	}
+
+	// O-31：init 容器是平台自有镜像（git/curl/sh），非特权加固零破坏成本；
+	// main/release 容器的默认值在 applyTaskDefaults 统一施加。
+	for i := range initContainers {
+		if b.HardenTaskContainers {
+			initContainers[i].SecurityContext = defaultSecurityContext(false)
+		}
+	}
+	b.applyTaskDefaults(&main, tr.Spec.Privileged)
 
 	backoffLimit := int32(0) // 重试由 TaskRun 控制器基于 RetryPolicy 重新创建 Job 决定,不用 Job 自带的重试
 
@@ -328,7 +388,6 @@ func (b *JobBuilder) mainContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 		WorkingDir:   workspaceMountPath,
 		VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspaceMountPath}},
 	}
-	applyPrivileged(&c, tr.Spec.Privileged)
 	return c
 }
 
@@ -380,7 +439,6 @@ func (b *JobBuilder) releaseContainer(tr *sdpv1alpha1.TaskRun) corev1.Container 
 			WorkingDir:   workspaceMountPath,
 			VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspaceMountPath}},
 		}
-		applyPrivileged(&c, tr.Spec.Privileged)
 		return c
 	default: // ReleaseSourceChart (and unspecified → chart)
 		chart := ""
@@ -410,19 +468,67 @@ func (b *JobBuilder) releaseContainer(tr *sdpv1alpha1.TaskRun) corev1.Container 
 			WorkingDir:   workspaceMountPath,
 			VolumeMounts: []corev1.VolumeMount{{Name: "workspace", MountPath: workspaceMountPath}},
 		}
-		applyPrivileged(&c, tr.Spec.Privileged)
 		return c
 	}
 }
 
-// applyPrivileged opts the container into privileged mode (G-4) — required
-// by docker-in-docker / containerd-in-containerd build images.
-func applyPrivileged(c *corev1.Container, privileged bool) {
-	if !privileged {
-		return
+// applyTaskDefaults funnels all O-31 hardening into one place (O-31 was
+// previously scattered in per-container applyPrivileged calls):
+//   - SecurityContext: privileged containers keep the bare privileged=true
+//     context (G-4 dind/cind builds); non-privileged containers get the
+//     default hardening (seccomp RuntimeDefault + no privilege escalation +
+//     capabilities dropped) when HardenTaskContainers is on — the default —
+//     and no SecurityContext at all when explicitly disabled.
+//   - Resources: platform defaults fill only the slots the TaskRun spec left
+//     unset; spec-provided requests/limits always win.
+func (b *JobBuilder) applyTaskDefaults(c *corev1.Container, privileged bool) {
+	if privileged {
+		priv := true
+		c.SecurityContext = &corev1.SecurityContext{Privileged: &priv}
+	} else if b.HardenTaskContainers {
+		c.SecurityContext = defaultSecurityContext(false)
 	}
-	priv := true
-	c.SecurityContext = &corev1.SecurityContext{Privileged: &priv}
+	if b.DefaultTaskResources != nil {
+		c.Resources = mergeResourceDefaults(c.Resources, *b.DefaultTaskResources)
+	}
+}
+
+// defaultSecurityContext returns the non-privileged baseline (O-31): seccomp
+// RuntimeDefault, no privilege escalation, ALL capabilities dropped except
+// NET_BIND_SERVICE (low-port binds are a legitimate task need; everything a
+// dind/cind build requires is opt-in via Privileged). RunAsNonRoot is
+// deliberately NOT forced: mainstream task images run as root and would fail
+// outright — the honest mitigation is drop-ALL caps + no-new-privs, with
+// Privileged reserved for build images that truly need it.
+func defaultSecurityContext(privileged bool) *corev1.SecurityContext {
+	if privileged {
+		priv := true
+		return &corev1.SecurityContext{Privileged: &priv}
+	}
+	noEsc := false
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: &noEsc,
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+			Add:  []corev1.Capability{"NET_BIND_SERVICE"},
+		},
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
+// mergeResourceDefaults fills only unset slots: Requests/Limits maps absent
+// from the spec are replaced by the platform defaults; maps present are kept
+// verbatim (no per-key mixing — a spec that declares some requests is treated
+// as "the task knows its footprint").
+func mergeResourceDefaults(spec, defaults corev1.ResourceRequirements) corev1.ResourceRequirements {
+	out := spec
+	if out.Requests == nil && len(defaults.Requests) > 0 {
+		out.Requests = defaults.Requests.DeepCopy()
+	}
+	if out.Limits == nil && len(defaults.Limits) > 0 {
+		out.Limits = defaults.Limits.DeepCopy()
+	}
+	return out
 }
 
 // sanitizeReleaseName makes a task name safe to use as a Helm release name

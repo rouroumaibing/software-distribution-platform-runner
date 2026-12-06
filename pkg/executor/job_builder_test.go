@@ -6,6 +6,7 @@ import (
 
 	sdpv1alpha1 "github.com/rouroumaibing/software-distribution-platform-runner/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 func envOf(c corev1.Container) map[string]string {
@@ -92,5 +93,150 @@ func TestConsumeContainerKeepsStorageURLDownload(t *testing.T) {
 	}
 	if !strings.Contains(inits[0].Command[2], "curl -fsSL -o") {
 		t.Fatalf("consume script must download the signed URL to a file:\n%s", inits[0].Command[2])
+	}
+}
+
+// O-31：非特权任务容器默认安全上下文——no-new-privs、drop ALL（保留
+// NET_BIND_SERVICE）、seccomp RuntimeDefault；RunAsNonRoot 刻意不强制
+// （主流任务镜像以 root 运行，强制即开箱即败）。
+func TestNonPrivilegedTaskHardenedByDefault(t *testing.T) {
+	b := NewJobBuilder()
+	b.DefaultTaskResources = executorDefaultsForTest()
+	tr := &sdpv1alpha1.TaskRun{
+		Spec: sdpv1alpha1.TaskRunSpec{
+			PipelineRunRef: "pr-1",
+			TaskName:       "build",
+			Type:           sdpv1alpha1.TaskTypeBuild,
+			Image:          "builder:1",
+		},
+	}
+	job := b.Build(tr)
+	main := job.Spec.Template.Spec.Containers[0]
+
+	sc := main.SecurityContext
+	if sc == nil {
+		t.Fatalf("non-privileged task container has no SecurityContext")
+	}
+	if sc.Privileged != nil && *sc.Privileged {
+		t.Fatalf("non-privileged task container must not be privileged")
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Fatalf("AllowPrivilegeEscalation must be false by default")
+	}
+	if sc.Capabilities == nil || len(sc.Capabilities.Drop) == 0 || sc.Capabilities.Drop[0] != "ALL" {
+		t.Fatalf("capabilities must drop ALL, got %+v", sc.Capabilities)
+	}
+	if sc.Capabilities == nil || len(sc.Capabilities.Add) != 1 || sc.Capabilities.Add[0] != "NET_BIND_SERVICE" {
+		t.Fatalf("NET_BIND_SERVICE must be the only added capability, got %+v", sc.Capabilities)
+	}
+	if sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("seccomp profile must be RuntimeDefault, got %+v", sc.SeccompProfile)
+	}
+	// init 容器同为平台自有镜像，加固必须同步覆盖
+	if len(job.Spec.Template.Spec.InitContainers) > 0 {
+		for _, ic := range job.Spec.Template.Spec.InitContainers {
+			if ic.SecurityContext == nil || ic.SecurityContext.AllowPrivilegeEscalation == nil {
+				t.Fatalf("init container %q not hardened", ic.Name)
+			}
+		}
+	}
+	// 平台默认资源兜底：spec 未声明 requests/limits 时注入
+	if main.Resources.Requests == nil || main.Resources.Requests.Cpu().String() != "100m" {
+		t.Fatalf("default cpu request not applied, got %+v", main.Resources.Requests)
+	}
+	if main.Resources.Limits == nil || main.Resources.Limits.Memory().String() != "2Gi" {
+		t.Fatalf("default memory limit not applied, got %+v", main.Resources.Limits)
+	}
+}
+
+// O-31：privileged 任务（dind/cind 构建，G-4）保持裸 privileged 上下文，
+// 加固默认值不得叠加成矛盾规格。
+func TestPrivilegedTaskKeepsPrivilegedContext(t *testing.T) {
+	b := NewJobBuilder()
+	tr := &sdpv1alpha1.TaskRun{
+		Spec: sdpv1alpha1.TaskRunSpec{
+			PipelineRunRef: "pr-1",
+			TaskName:       "build-image",
+			Type:           sdpv1alpha1.TaskTypeBuild,
+			Image:          "dind:1",
+			Privileged:     true,
+		},
+	}
+	sc := b.Build(tr).Spec.Template.Spec.Containers[0].SecurityContext
+	if sc == nil || sc.Privileged == nil || !*sc.Privileged {
+		t.Fatalf("privileged task container lost its privileged context: %+v", sc)
+	}
+	if sc.AllowPrivilegeEscalation != nil {
+		t.Fatalf("privileged context must stay bare, got AllowPrivilegeEscalation=%v", *sc.AllowPrivilegeEscalation)
+	}
+}
+
+// O-31：SDP_TASK_HARDEN=false（HardenTaskContainers=false）回退旧行为——
+// 非特权容器无 SecurityContext。
+func TestHardeningOffPreservesLegacyBehavior(t *testing.T) {
+	b := NewJobBuilder()
+	b.HardenTaskContainers = false
+	tr := &sdpv1alpha1.TaskRun{
+		Spec: sdpv1alpha1.TaskRunSpec{
+			PipelineRunRef: "pr-1",
+			TaskName:       "build",
+			Type:           sdpv1alpha1.TaskTypeBuild,
+			Image:          "builder:1",
+		},
+	}
+	if sc := b.Build(tr).Spec.Template.Spec.Containers[0].SecurityContext; sc != nil {
+		t.Fatalf("hardening off must leave SecurityContext nil, got %+v", sc)
+	}
+}
+
+// O-31：任务 spec 自带 requests 时原样保留（不做逐键混合——声明了部分
+// requests 视为任务清楚自己的体量）；自带 limits 为空时平台默认补位。
+func TestSpecResourcesWinOverDefaults(t *testing.T) {
+	b := NewJobBuilder()
+	b.DefaultTaskResources = executorDefaultsForTest()
+	tr := &sdpv1alpha1.TaskRun{
+		Spec: sdpv1alpha1.TaskRunSpec{
+			PipelineRunRef: "pr-1",
+			TaskName:       "build",
+			Type:           sdpv1alpha1.TaskTypeBuild,
+			Image:          "builder:1",
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("500m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+			},
+		},
+	}
+	res := b.Build(tr).Spec.Template.Spec.Containers[0].Resources
+	if res.Requests.Cpu().String() != "500m" || res.Requests.Memory().String() != "512Mi" {
+		t.Fatalf("spec requests must win verbatim, got %+v", res.Requests)
+	}
+	if res.Limits == nil || res.Limits.Memory().String() != "2Gi" {
+		t.Fatalf("default limits must fill unset slots, got %+v", res.Limits)
+	}
+}
+
+// O-31：非法 quantity 值降级为"无默认"而不是构造坏 Job。
+func TestParseDefaultTaskResourcesDegrades(t *testing.T) {
+	if got := ParseDefaultTaskResources("bogus-cpu", "128Mi", "2", "2Gi"); got != nil {
+		t.Fatalf("invalid request quantity must degrade to nil, got %+v", got)
+	}
+	got := ParseDefaultTaskResources("", "", "2", "2Gi")
+	if got == nil || len(got.Requests) != 0 || got.Limits.Cpu().String() != "2" {
+		t.Fatalf("limits-only defaults must survive, got %+v", got)
+	}
+}
+
+func executorDefaultsForTest() *corev1.ResourceRequirements {
+	return &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("100m"),
+			corev1.ResourceMemory: resource.MustParse("128Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("2"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
 	}
 }
