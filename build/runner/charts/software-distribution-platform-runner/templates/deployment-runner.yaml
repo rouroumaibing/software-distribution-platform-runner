@@ -30,6 +30,18 @@ spec:
       containers:
         - name: container-1
           env:
+            {{- /* O-32 防呆：多副本不开 LeaderElection 会双 reconcile（重复建 Job/Pod）。
+                 basic.leaderElection 显式设 "true"/"false" 可覆盖；缺省自动 = replicaCount>1 */}}
+            {{- $autoLE := "false" }}
+            {{- if gt (int .Values.basic.replicaCount) 1 }}
+            {{- $autoLE = "true" }}
+            {{- end }}
+            - name: LEADER_ELECTION
+              value: {{ .Values.basic.leaderElection | toString | default $autoLE | quote }}
+            # O-35：json = 统一采集 schema（单行 {"time","level","component","scope","msg"}）；
+            # 空/text = klog 文本（兼容旧行为）。
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | default "" | quote }}
             - name: HUB_GATEWAY_URL
               value: {{ .Values.hub.gatewayUrl }}
             # hub 后端 TLS：runner 挂 CA 后凭 SSL_CERT_FILE 建立信任（gorilla 默认
@@ -97,6 +109,17 @@ spec:
             - name: SDP_ROLLOUT_IMAGE_PULL_SECRET
               value: {{ .Values.rollout.imagePullSecret | quote }}
 {{- end }}
+            # O-31：任务容器平台默认安全上下文 + 资源兜底（values taskDefaults）
+            - name: SDP_TASK_HARDEN
+              value: {{ .Values.taskDefaults.hardening | toString | default "true" | quote }}
+            - name: SDP_TASK_CPU_REQUEST
+              value: {{ .Values.taskDefaults.cpuRequest | quote }}
+            - name: SDP_TASK_MEM_REQUEST
+              value: {{ .Values.taskDefaults.memRequest | quote }}
+            - name: SDP_TASK_CPU_LIMIT
+              value: {{ .Values.taskDefaults.cpuLimit | quote }}
+            - name: SDP_TASK_MEM_LIMIT
+              value: {{ .Values.taskDefaults.memLimit | quote }}
           image: {{ .Values.image.imageAddr }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if .Values.hub.caSecretName }}

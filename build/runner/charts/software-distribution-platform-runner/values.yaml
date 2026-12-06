@@ -1,10 +1,17 @@
 # 默认命名空间（与 hub chart 同约定：所有名字空间内资源注入 metadata.namespace，默认 sdp-workflow）
 namespace: sdp-workflow
 
+# O-35：json = 统一采集 schema（单行 JSON）；空 = klog 文本（兼容旧行为）。
+logFormat: ""
+
 basic:
   # k8s 资源名统一用短名（镜像名才是全名）
   component: runner
   replicaCount: 1
+  # LeaderElection 开关：缺省（""）自动 = replicaCount>1 时开启（O-32 防呆，多副本
+  # 不开选主会双 reconcile 重复建 Job/Pod）。显式设 "true"/"false" 覆盖自动值；
+  # 选主所需 RBAC 已在 chart rbac.yaml ClusterRole 中。
+  leaderElection: ""
 
 image:
   imageAddr: harbor.sdpworkflow.com/sdp/software-distribution-platform-runner:v0.0.1
@@ -74,3 +81,14 @@ rollout:
   # 动态创建，default SA 无法在部署期预置，故凭据必须在 Pod spec 显式声明。
   # 留空 = 公开 registry，不注入。
   imagePullSecret: ""
+
+# O-31 任务容器平台默认值：非特权任务容器自动带安全上下文（seccomp
+# RuntimeDefault + 禁提权 + drop ALL 保留 NET_BIND_SERVICE；privileged 构建路径
+# 不受影响），并给未声明 resources 的任务补 requests/limits 兜底（防单任务吃满
+# 节点）。任务 spec 自带的 resources 恒优先。hardening 设 false 回退旧行为。
+taskDefaults:
+  hardening: true
+  cpuRequest: 100m
+  memRequest: 128Mi
+  cpuLimit: "2"
+  memLimit: 2Gi
