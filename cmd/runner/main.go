@@ -23,6 +23,7 @@ import (
 	"github.com/rouroumaibing/software-distribution-platform-runner/internal/dispatch"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/connector"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/executor"
+	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/logging"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/metrics"
 )
 
@@ -40,10 +41,14 @@ const maxManagerStartAttempts = 10
 var runnerVersion = "dev"
 
 func main() {
-	// controller-runtime 的 reconciler 错误（含 Reconciler error 重试日志）走
-	// 其自身 logger —— 不 SetLogger 会被 delegating logger 静默丢弃（2026-09-26
-	// 排查 ensureRunRBAC 卡点时实测：错误完全不可见）。zap dev 模式接上即可。
-	logf.SetLogger(zap.New(zap.UseDevMode(true)))
+	// O-35：LOG_FORMAT=json 时整套日志走统一 JSON schema（本包封装 + logr
+	// sink 接管 controller-runtime）；text 模式回落历史行为——zap dev 接管
+	// reconciler 日志（不 SetLogger 会被 delegating logger 静默丢弃，2026-09-26
+	// 排查 ensureRunRBAC 卡点时实测：错误完全不可见）。
+	logging.Init()
+	if !logging.SetControllerLogger() {
+		logf.SetLogger(zap.New(zap.UseDevMode(true)))
+	}
 
 	scheme := clientgoscheme.Scheme
 	utilruntime.Must(sdpv1alpha1.AddToScheme(scheme))
@@ -144,6 +149,15 @@ func main() {
 		HubBaseURL:    envOr("SDP_HUB_BASE_URL", "https://hub.sdp-workflow.svc:8080"),
 		HubAPIToken:   os.Getenv("SDP_HUB_API_TOKEN"),
 		HubCABundle:   readHubCABundle(os.Getenv("SDP_HUB_CA_FILE")),
+		// O-31：任务容器平台默认安全上下文 + 资源兜底。SDP_TASK_HARDEN 默认开，
+		// 显式 "false" 回退旧行为；资源默认值未配置的槽位不注入（不归零容器）。
+		HardenTaskContainers: envOr("SDP_TASK_HARDEN", "true") == "true",
+		DefaultTaskResources: executor.ParseDefaultTaskResources(
+			envOr("SDP_TASK_CPU_REQUEST", "100m"),
+			envOr("SDP_TASK_MEM_REQUEST", "128Mi"),
+			envOr("SDP_TASK_CPU_LIMIT", "2"),
+			envOr("SDP_TASK_MEM_LIMIT", "2Gi"),
+		),
 	}
 
 	// startManager builds a fresh controller-runtime manager, (re)wires the
