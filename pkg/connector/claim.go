@@ -6,10 +6,25 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	runnerapi "github.com/rouroumaibing/software-distribution-platform-runner/api/v1alpha1"
 )
+
+// httpClaimURL converts the WS gateway URL to its HTTP(S) counterpart: the
+// claim endpoint is a plain POST (no WebSocket upgrade), so the wss:// scheme
+// fed straight to net/http fails with "unsupported protocol scheme".
+func httpClaimURL(hubURL string) string {
+	switch {
+	case strings.HasPrefix(hubURL, "wss://"):
+		return "https://" + strings.TrimPrefix(hubURL, "wss://")
+	case strings.HasPrefix(hubURL, "ws://"):
+		return "http://" + strings.TrimPrefix(hubURL, "ws://")
+	default:
+		return hubURL
+	}
+}
 
 // claimedJob mirrors the hub claim endpoint response item: the full apply
 // payload plus identifiers (coordination-design §2.6 目标态).
@@ -69,7 +84,7 @@ func (c *Client) ClaimOnce(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.hubURL+"/claims", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpClaimURL(c.hubURL)+"/claims", bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
