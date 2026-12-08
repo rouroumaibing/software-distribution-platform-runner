@@ -174,9 +174,13 @@ function build_runner(){
     pushd "${PROJECT_ROOT}" > /dev/null
     echo "== go build (linux/${arch}) ${component} =="
     # -buildvcs=false：从 tar/artifact 展开的无 .git 源码构建时，Go 默认的 VCS 戳记
-    # 会直接报错退出；版本信息已由 ldflags -X main.version 注入，无需 VCS 戳记。
+    # 会直接报错退出；版本信息由 ldflags 注入，无需 VCS 戳记。
+    # runnerVersion 注入 imageTag（SemVer.stamp）而非裸 SemVer：升级对账两端
+    # （op.Detail = 版本矩阵 = 镜像 tag、agent_version = 二进制自报）必须同为
+    # imageTag 才能相等——裸 SemVer 与可拉取 tag 是两个版本命名空间，注入裸值
+    # 会让 ReconcileUpgrade 永远 mismatch（2026-12-08 E2E 演练实锤）。
     GOOS=linux GOARCH=${arch} go build -buildvcs=false -trimpath \
-        -ldflags "-s -w -X main.buildDate=${buildDate} -X main.version=${version}" \
+        -ldflags "-s -w -X main.buildDate=${buildDate} -X main.runnerVersion=${imageTag}" \
         -o "${OUTPUTDIR}/staging/${component}" ./cmd/runner
     popd > /dev/null
     if [ -f "${OUTPUTDIR}/staging/${component}" ]; then

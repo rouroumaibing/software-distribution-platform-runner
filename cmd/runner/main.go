@@ -40,6 +40,10 @@ const maxManagerStartAttempts = 10
 // is the honest default for un-tagged local builds.
 var runnerVersion = "dev"
 
+// buildDate is the build-time timestamp (ldflags -X main.buildDate), reported
+// alongside runnerVersion for support diagnostics. "dev" keeps local runs honest.
+var buildDate = "dev"
+
 func main() {
 	// O-35：LOG_FORMAT=json 时整套日志走统一 JSON schema（本包封装 + logr
 	// sink 接管 controller-runtime）；text 模式回落历史行为——zap dev 接管
