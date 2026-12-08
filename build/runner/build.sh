@@ -228,32 +228,45 @@ vendor_tool_bin() {
     local name="$1" ver="$2" explicit_env="$3" arch="$4" dest="$5"
     local cache_file="${SDP_TOOL_BIN_CACHE}/${name}-${ver}-${arch}"
     mkdir -p "$(dirname "${dest}")" "${SDP_TOOL_BIN_CACHE}"
+    # 缓存有效性 = 非空（-s）。「存在」不算有效：curl 半途断连会留下 0 字节
+    # 文件（2026-12-08 实锤——空 kubectl 被 shell 当空脚本解释、静默 exit 0，
+    # 全部 kubectl 型任务 Job 变成无声 no-op）。
     local explicit="${!explicit_env:-}"
-    if [ -n "${explicit}" ] && [ -f "${explicit}" ]; then
+    if [ -n "${explicit}" ] && [ -s "${explicit}" ]; then
         cp "${explicit}" "${dest}"
         echo "== vendored ${name} from ${explicit} =="
         return 0
     fi
-    if [ -f "${cache_file}" ]; then
+    if [ -s "${cache_file}" ]; then
         cp "${cache_file}" "${dest}"
         echo "== vendored ${name} from cache (${cache_file}) =="
         return 0
     fi
+    rm -f "${cache_file}" # 清掉 0 字节/半截残file，给重下机会
     echo "== fetching ${name} ${ver} linux/${arch} into cache (${cache_file}) ==" >&2
+    # 下载一律落 tmp 再校验后 mv：失败/半截文件绝不进缓存位
+    local tmp="${cache_file}.part"
     if [ "${name}" = "helm" ]; then
         local tgz="${SDP_TOOL_BIN_CACHE}/helm-${ver}-linux-${arch}.tar.gz"
         curl -fSLo "${tgz}" \
             "${SDP_HELM_BASE_URL:-https://get.helm.sh}/helm-${ver}-linux-${arch}.tar.gz" \
-            || { echo "ERROR: helm ${ver} 下载失败（受限网络请设 SDP_HELM_BIN 或预置 ${cache_file}）" >&2; exit 1; }
+            || { rm -f "${tgz}"; echo "ERROR: helm ${ver} 下载失败（受限网络请设 SDP_HELM_BIN 或预置 ${cache_file}）" >&2; exit 1; }
         tar -xzf "${tgz}" -C "${SDP_TOOL_BIN_CACHE}" "linux-${arch}/helm"
-        mv "${SDP_TOOL_BIN_CACHE}/linux-${arch}/helm" "${cache_file}"
+        mv "${SDP_TOOL_BIN_CACHE}/linux-${arch}/helm" "${tmp}"
         rmdir "${SDP_TOOL_BIN_CACHE}/linux-${arch}" 2>/dev/null || true
         rm -f "${tgz}"
     else
-        curl -fSLo "${cache_file}" \
+        curl -fSLo "${tmp}" \
             "${SDP_KUBECTL_BASE_URL:-https://dl.k8s.io}/release/${ver}/bin/linux/${arch}/${name}" \
-            || { echo "ERROR: ${name} ${ver} 下载失败（受限网络请设 SDP_KUBECTL_BIN 或预置 ${cache_file}）" >&2; exit 1; }
+            || { rm -f "${tmp}"; echo "ERROR: ${name} ${ver} 下载失败（受限网络请设 SDP_KUBECTL_BIN 或预置 ${cache_file}）" >&2; exit 1; }
     fi
+    if [ ! -s "${tmp}" ]; then
+        rm -f "${tmp}"
+        echo "ERROR: ${name} ${ver} 下载产物为空，拒绝入缓存" >&2
+        exit 1
+    fi
+    mv "${tmp}" "${cache_file}"
+    chmod +x "${cache_file}"
     cp "${cache_file}" "${dest}"
 }
 
