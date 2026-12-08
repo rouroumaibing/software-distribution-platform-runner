@@ -95,6 +95,12 @@ spec:
             # 自升级 Job 用 runner 自身镜像（kubectl 内置）
             - name: SDP_UPGRADE_KUBECTL_IMAGE
               value: {{ .Values.image.imageAddr }}
+            # 私有 registry（CCE SWR / 自建 Harbor）：升级 Job Pod 的拉取凭据。
+            # 空值 = 公开 registry 不注入；CCE 默认 default-secret。
+            {{- if .Values.selfUpgrade.imagePullSecret }}
+            - name: SDP_UPGRADE_IMAGE_PULL_SECRET
+              value: {{ .Values.selfUpgrade.imagePullSecret | quote }}
+            {{- end }}
 {{- else }}
             - name: SDP_UPGRADE_DISABLED
               value: "true"

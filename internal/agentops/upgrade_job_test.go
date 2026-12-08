@@ -101,3 +101,41 @@ func TestExecuteUpgradeDisabledReportsFailed(t *testing.T) {
 		t.Errorf("message = %q, want mention of disabled", msg)
 	}
 }
+
+// 私有 registry（CCE SWR / 自建 Harbor）下升级 Job 必须携带拉取凭据——缺它
+// 时匿名 token 401、op 只能等 15min 超时对账（2026-12-08 #1 E2E 演练实锤）。
+func TestBuildUpgradeJobSpecImagePullSecret(t *testing.T) {
+	p := &runnerapi.AgentOpDispatchPayload{
+		OpID:     "aaaaaaaa-bbbb-cccc-dddd-eeeeffff0000",
+		TargetID: "target-1",
+		OpType:   runnerapi.AgentOpTypeUpgrade,
+		Detail:   "26.12.0.20261208184455",
+	}
+
+	t.Run("secret set -> job carries it", func(t *testing.T) {
+		opts := upgradeOpts{Namespace: "ns", Deployment: "runner", Container: "container-1",
+			ServiceAcct: "sdp-runner", NewImage: "swr.example/runner", KubectlImg: DefaultKubectlImage,
+			Timeout: "8m", ImagePullSecret: "default-secret"}
+		_, job, err := BuildUpgradeJobSpec(p, opts)
+		if err != nil {
+			t.Fatalf("BuildUpgradeJobSpec: %v", err)
+		}
+		ips := job.Spec.Template.Spec.ImagePullSecrets
+		if len(ips) != 1 || ips[0].Name != "default-secret" {
+			t.Fatalf("imagePullSecrets = %+v, want [{default-secret}]", ips)
+		}
+	})
+
+	t.Run("secret empty -> no imagePullSecrets key", func(t *testing.T) {
+		opts := upgradeOpts{Namespace: "ns", Deployment: "runner", Container: "container-1",
+			ServiceAcct: "sdp-runner", NewImage: "swr.example/runner", KubectlImg: DefaultKubectlImage,
+			Timeout: "8m"}
+		_, job, err := BuildUpgradeJobSpec(p, opts)
+		if err != nil {
+			t.Fatalf("BuildUpgradeJobSpec: %v", err)
+		}
+		if len(job.Spec.Template.Spec.ImagePullSecrets) != 0 {
+			t.Fatalf("imagePullSecrets should be absent for public registries")
+		}
+	})
+}

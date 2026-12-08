@@ -91,6 +91,9 @@ type Handler struct {
 	SelfSA           string
 	SelfRunnerImage  string // 镜像名（不含 tag），新镜像 = SelfRunnerImage + ":" + 版本
 	SelfKubectlImage string
+	// SelfImagePullSecret: registry credential name for the upgrade Job pod
+	// (SDP_UPGRADE_IMAGE_PULL_SECRET, chart selfUpgrade.imagePullSecret).
+	SelfImagePullSecret string
 
 	// SelfUpgradeDisabled：部署方显式关闭自升级（chart runner.selfUpgrade.enabled=false
 	// 注入 SDP_UPGRADE_DISABLED=true）。关闭后收到 upgrade op 一律回 failed ——
@@ -359,17 +362,22 @@ type upgradeOpts struct {
 	NewImage    string
 	KubectlImg  string
 	Timeout     string
+	// ImagePullSecret names the registry credential the Job pod needs when the
+	// cluster cannot pull anonymously (private SWR/Harbor). Empty = no secret
+	// (public registry). The chart injects it from selfUpgrade.imagePullSecret.
+	ImagePullSecret string
 }
 
 func (h *Handler) upgradeOpts(ns string) upgradeOpts {
 	return upgradeOpts{
-		Namespace:   ns,
-		Deployment:  orDefault(h.SelfDeployment, DefaultSelfDeployment),
-		Container:   orDefault(h.SelfContainer, DefaultSelfContainer),
-		ServiceAcct: orDefault(h.SelfSA, DefaultSelfSA),
-		NewImage:    orDefault(h.SelfRunnerImage, DefaultRunnerImageName),
-		KubectlImg:  orDefault(h.SelfKubectlImage, DefaultKubectlImage),
-		Timeout:     "8m",
+		Namespace:       ns,
+		Deployment:      orDefault(h.SelfDeployment, DefaultSelfDeployment),
+		Container:       orDefault(h.SelfContainer, DefaultSelfContainer),
+		ServiceAcct:     orDefault(h.SelfSA, DefaultSelfSA),
+		NewImage:        orDefault(h.SelfRunnerImage, DefaultRunnerImageName),
+		KubectlImg:      orDefault(h.SelfKubectlImage, DefaultKubectlImage),
+		Timeout:         "8m",
+		ImagePullSecret: h.SelfImagePullSecret,
 	}
 }
 
@@ -422,6 +430,14 @@ func BuildUpgradeJobSpec(p *runnerapi.AgentOpDispatchPayload, o upgradeOpts) (st
 				},
 			},
 		},
+	}
+	// Private registry (CCE SWR / self-hosted Harbor): without the pull
+	// secret the Job pod's anonymous token fetch gets 401 and the upgrade
+	// op can only die by timeout — caught live in the #1 E2E drill.
+	if o.ImagePullSecret != "" {
+		job.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{
+			{Name: o.ImagePullSecret},
+		}
 	}
 	return o.Namespace, job, nil
 }

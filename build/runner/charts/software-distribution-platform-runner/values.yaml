@@ -71,6 +71,9 @@ jobImages:
 #      默认值，可用 SDP_UPGRADE_KUBECTL_IMAGE 覆盖）。
 selfUpgrade:
   enabled: false
+  # 升级 Job Pod 的 imagePullSecret 名（私有 registry 必填，CCE 默认 default-secret；
+  # 空 = 公开 registry，Job spec 不带 imagePullSecrets）。
+  imagePullSecret: ""
 
 # canary 发布：<workload>-sdp 流量服务的 targetPort。缺省自动取 stable workload
 # 已声明的第一个容器端口，无声明时兜底 8080；显式设置即强制覆盖（端口冲突环境用）。

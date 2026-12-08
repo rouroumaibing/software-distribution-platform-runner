@@ -139,6 +139,7 @@ func main() {
 		SelfSA:              envOr("SDP_UPGRADE_SA", agentops.DefaultSelfSA),
 		SelfRunnerImage:     envOr("SDP_RUNNER_IMAGE", agentops.DefaultRunnerImageName),
 		SelfKubectlImage:    envOr("SDP_UPGRADE_KUBECTL_IMAGE", agentops.DefaultKubectlImage),
+		SelfImagePullSecret: os.Getenv("SDP_UPGRADE_IMAGE_PULL_SECRET"),
 		SelfUpgradeDisabled: os.Getenv("SDP_UPGRADE_DISABLED") == "true",
 	}
 	conn.OnMessage(sdpv1alpha1.MessageAgentOp, agentOpHandler.Handle)
