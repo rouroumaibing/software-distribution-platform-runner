@@ -234,7 +234,14 @@ resolve_runtime; echo "== container runtime: ${SDP_RUNTIME} =="
 function build_runner_docker_image(){
     pushd "${OUTPUTDIR}/images" > /dev/null
     echo "== build ${component}:${imageTag} (linux/${arch}, runtime=${SDP_RUNTIME}) =="
-    sdp_build . "${component}:${imageTag}" --platform "linux/${arch}"
+    # 镜像内第三方二进制下载源可经环境变量覆盖（Dockerfile ARG 同名接线）：
+    #   SDP_KUBECTL_BASE_URL（默认 https://dl.k8s.io；无国内原始二进制镜像，
+    #   需要时可用节点本地 HTTP 服务按 ${BASE}/release/<ver>/bin/<arch>/ 布局兜底）
+    #   SDP_HELM_BASE_URL（默认 https://get.helm.sh；国内可用
+    #   https://mirrors.huaweicloud.com/helm/<HELM_VERSION>，文件与官方逐字节同源）
+    sdp_build . "${component}:${imageTag}" --platform "linux/${arch}" \
+        --build-arg "KUBECTL_BASE_URL=${SDP_KUBECTL_BASE_URL:-https://dl.k8s.io}" \
+        --build-arg "HELM_BASE_URL=${SDP_HELM_BASE_URL:-https://get.helm.sh}"
     sdp_save "${component}:${imageTag}" "${OUTPUTDIR}/images/${component}-${imageTag}.tar"
     if [ -f "${OUTPUTDIR}/images/${component}-${imageTag}.tar" ]; then
         echo "${component} build image successfully."
