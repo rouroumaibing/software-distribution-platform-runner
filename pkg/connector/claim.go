@@ -47,6 +47,15 @@ type claimResponse struct {
 // atomically hub-side, so the two tracks never hand out the same job twice.
 //
 // A zero/negative interval disables the poller.
+//
+// Role after the hub-side pending delivery pump (RunPendingDelivery, 1s
+// default): the pump recovers missed pushes within ~1s whenever the target's
+// connection is live, so this poller is a pure safety net for pathological
+// states only (stale conn-table entry, hub-side data loss). Its interval
+// bounds worst-case recovery latency, not the normal delivery path - do not
+// tune it down for latency. No jitter by design: claim is a per-target
+// indexed lookup, and the fixed period keeps aggregate poll QPS at
+// targets/interval even at scale.
 func (c *Client) RunClaimPoller(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		return
