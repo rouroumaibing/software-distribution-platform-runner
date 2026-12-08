@@ -17,6 +17,18 @@ buildStamp=$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)
 
 buildDate=$(TZ=Asia/Shanghai date +%FT%T%z)
 
+# ----- 镜像内第三方工具二进制（vendored，镜像构建零外网依赖）-----
+# Dockerfile 只 COPY 上下文 .bin/<arch>/，不下载。三档解析：
+#   1. SDP_KUBECTL_BIN / SDP_HELM_BIN：显式指定现成二进制路径（受限网络节点人工备料）；
+#   2. 节点本地版本化缓存 SDP_TOOL_BIN_CACHE（默认 ~/.cache/sdp-build/tool-bin/，
+#      文件名 kubectl-<ver>-<arch> / helm-<ver>-<arch>）：下载一次永久复用；
+#   3. 下载并落缓存：SDP_KUBECTL_BASE_URL（默认 https://dl.k8s.io；kubectl 无国内
+#      原始二进制镜像）/ SDP_HELM_BASE_URL（默认 https://get.helm.sh；国内可用
+#      https://mirrors.huaweicloud.com/helm，文件与官方逐字节同源）。
+SDP_KUBECTL_VERSION="${SDP_KUBECTL_VERSION:-v1.30.3}"
+SDP_HELM_VERSION="${SDP_HELM_VERSION:-v3.14.4}"
+SDP_TOOL_BIN_CACHE="${SDP_TOOL_BIN_CACHE:-${HOME}/.cache/sdp-build/tool-bin}"
+
 function clean(){
     rm -rf "${OUTPUTDIR}"
     echo "${component} output cleaned."
@@ -205,6 +217,42 @@ resolve_runtime() {
     nerdctl info >/dev/null 2>&1 || { echo "ERROR: containerd/nerdctl 不可达" >&2; exit 1; }
 }
 
+# vendor_tool_bin <name> <version> <explicit_path_env> <arch> <dest>
+# 解析顺序见文件头 vendored 注释；解析成功保证 <dest> 为目标 arch 的可执行文件。
+# curl -fSLo 非 2xx 即失败退出；下载产物先落缓存再拷贝到上下文（断点不重头）。
+vendor_tool_bin() {
+    local name="$1" ver="$2" explicit_env="$3" arch="$4" dest="$5"
+    local cache_file="${SDP_TOOL_BIN_CACHE}/${name}-${ver}-${arch}"
+    mkdir -p "$(dirname "${dest}")" "${SDP_TOOL_BIN_CACHE}"
+    local explicit="${!explicit_env:-}"
+    if [ -n "${explicit}" ] && [ -f "${explicit}" ]; then
+        cp "${explicit}" "${dest}"
+        echo "== vendored ${name} from ${explicit} =="
+        return 0
+    fi
+    if [ -f "${cache_file}" ]; then
+        cp "${cache_file}" "${dest}"
+        echo "== vendored ${name} from cache (${cache_file}) =="
+        return 0
+    fi
+    echo "== fetching ${name} ${ver} linux/${arch} into cache (${cache_file}) ==" >&2
+    if [ "${name}" = "helm" ]; then
+        local tgz="${SDP_TOOL_BIN_CACHE}/helm-${ver}-linux-${arch}.tar.gz"
+        curl -fSLo "${tgz}" \
+            "${SDP_HELM_BASE_URL:-https://get.helm.sh}/helm-${ver}-linux-${arch}.tar.gz" \
+            || { echo "ERROR: helm ${ver} 下载失败（受限网络请设 SDP_HELM_BIN 或预置 ${cache_file}）" >&2; exit 1; }
+        tar -xzf "${tgz}" -C "${SDP_TOOL_BIN_CACHE}" "linux-${arch}/helm"
+        mv "${SDP_TOOL_BIN_CACHE}/linux-${arch}/helm" "${cache_file}"
+        rmdir "${SDP_TOOL_BIN_CACHE}/linux-${arch}" 2>/dev/null || true
+        rm -f "${tgz}"
+    else
+        curl -fSLo "${cache_file}" \
+            "${SDP_KUBECTL_BASE_URL:-https://dl.k8s.io}/release/${ver}/bin/linux/${arch}/${name}" \
+            || { echo "ERROR: ${name} ${ver} 下载失败（受限网络请设 SDP_KUBECTL_BIN 或预置 ${cache_file}）" >&2; exit 1; }
+    fi
+    cp "${cache_file}" "${dest}"
+}
+
 sdp_build() { local ctx="$1" img="$2"; shift 2
     case "${SDP_RUNTIME}" in
         docker)  docker  build  "$@" -t "$img" "$ctx" ;;
@@ -234,14 +282,13 @@ resolve_runtime; echo "== container runtime: ${SDP_RUNTIME} =="
 function build_runner_docker_image(){
     pushd "${OUTPUTDIR}/images" > /dev/null
     echo "== build ${component}:${imageTag} (linux/${arch}, runtime=${SDP_RUNTIME}) =="
-    # 镜像内第三方二进制下载源可经环境变量覆盖（Dockerfile ARG 同名接线）：
-    #   SDP_KUBECTL_BASE_URL（默认 https://dl.k8s.io；无国内原始二进制镜像，
-    #   需要时可用节点本地 HTTP 服务按 ${BASE}/release/<ver>/bin/<arch>/ 布局兜底）
-    #   SDP_HELM_BASE_URL（默认 https://get.helm.sh；国内可用
-    #   https://mirrors.huaweicloud.com/helm/<HELM_VERSION>，文件与官方逐字节同源）
-    sdp_build . "${component}:${imageTag}" --platform "linux/${arch}" \
-        --build-arg "KUBECTL_BASE_URL=${SDP_KUBECTL_BASE_URL:-https://dl.k8s.io}" \
-        --build-arg "HELM_BASE_URL=${SDP_HELM_BASE_URL:-https://get.helm.sh}"
+    # 工具二进制 vendored 进上下文（解析顺序与缓存语义见文件头注释）：
+    # 显式指定路径 → 节点本地版本化缓存 → 下载落缓存。Dockerfile 只 COPY，
+    # 镜像构建对 dl.k8s.io/get.helm.sh 零网络依赖。
+    vendor_tool_bin kubectl "${SDP_KUBECTL_VERSION}" SDP_KUBECTL_BIN "${arch}" ".bin/kubectl"
+    vendor_tool_bin helm "${SDP_HELM_VERSION}" SDP_HELM_BIN "${arch}" ".bin/helm"
+    sdp_build . "${component}:${imageTag}" --platform "linux/${arch}"
+    rm -rf ".bin"
     sdp_save "${component}:${imageTag}" "${OUTPUTDIR}/images/${component}-${imageTag}.tar"
     if [ -f "${OUTPUTDIR}/images/${component}-${imageTag}.tar" ]; then
         echo "${component} build image successfully."
