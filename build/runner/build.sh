@@ -62,6 +62,16 @@ function prepare_go_mod(){
     export GONOSUMDB='*'
     export GOSUMDB=off
     export CGO_ENABLED=0
+    # ----- 共享构建缓存（PERFORMANCE-100X P-7，三仓 build.sh 同型同步）-----
+    # GOCACHE/GOMODCACHE 指向仓外稳定目录（可挂 PVC/NFS 供多构建节点共享）：
+    # 命中缓存时冷构建退化为热构建（模块拉取 + 全量编译 → 增量链接）。
+    # 缓存键含源码内容 hash，坏缓存表现为缓存失效重编，不会产出错误产物；
+    # 显式 export SDP_GOCACHE_DIR="" / SDP_GOMODCACHE_DIR="" 恢复 Go 默认。
+    GOCACHE_DIR="${SDP_GOCACHE_DIR:-${HOME}/.cache/sdp-build/go-build}"
+    GOMODCACHE_DIR="${SDP_GOMODCACHE_DIR:-${HOME}/.cache/sdp-build/go-mod}"
+    export GOCACHE="${GOCACHE_DIR}"
+    export GOMODCACHE="${GOMODCACHE_DIR}"
+    mkdir -p "${GOCACHE_DIR}" "${GOMODCACHE_DIR}"
 }
 
 function prepare_build_file(){
