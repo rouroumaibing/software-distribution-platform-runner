@@ -73,11 +73,14 @@ func Init() {
 		klog.LogToStderr(false)
 		AdoptStdlibLog()
 	} else if sink != nil {
-		// text 模式 + LOG_FILE：klog 需同样走双写 sink（陷阱同 JSON 模式：
-		// LogToStderr(false) + one_output=true，否则绕过 writer / 重复两行）。
+		// text 模式 + LOG_FILE：runner 的日志主体在 text 模式走 zap
+		// （controller-runtime，见 main.go）与 stdlib log，都不经 klog——
+		// 这里只接管 klog 调用点；zap 经 ControllerDestWriter、stdlib 经
+		// AdoptStdlibLog 的 text 分支接入同一双写 sink。
 		_ = fs.Set("one_output", "true")
 		klog.SetOutput(sink)
 		klog.LogToStderr(false)
+		AdoptStdlibLog()
 	}
 }
 
@@ -113,7 +116,23 @@ func AdoptStdlibLog() {
 	if jsonEnabled() {
 		log.SetFlags(0)
 		log.SetOutput(&jsonLineWriter{out: effectiveSink(), component: "runner"})
+		return
 	}
+	if sink != nil {
+		// text + LOG_FILE：stdlib 原样行双写（保留自带时间戳，不改行格式）。
+		log.SetOutput(sink)
+	}
+}
+
+// ControllerDestWriter reports the destination controller-runtime's zap
+// logger should write to in text mode. zap's default is stderr-only; when
+// LOG_FILE is set it must dual-write to the same sink as everything else
+// (stderr + rotated file), otherwise reconciler logs never reach the file.
+func ControllerDestWriter() (io.Writer, bool) {
+	if sink != nil {
+		return sink, true
+	}
+	return nil, false
 }
 
 func jsonEnabled() bool { return strings.EqualFold(os.Getenv("LOG_FORMAT"), "json") }

@@ -51,7 +51,15 @@ func main() {
 	// 排查 ensureRunRBAC 卡点时实测：错误完全不可见）。
 	logging.Init()
 	if !logging.SetControllerLogger() {
-		logf.SetLogger(zap.New(zap.UseDevMode(true)))
+		// text 模式：zap dev 接管 reconciler 日志（不 SetLogger 会被
+		// delegating logger 静默丢弃，2026-09-26 排查 ensureRunRBAC 卡点时
+		// 实测：错误完全不可见）。LOG_FILE 落盘时 zap 必须走同一双写 sink，
+		// 否则 reconciler 日志绕过文件只进 stderr。
+		opts := zap.Options{Development: true}
+		if w, ok := logging.ControllerDestWriter(); ok {
+			opts.DestWriter = w
+		}
+		logf.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	}
 
 	scheme := clientgoscheme.Scheme
