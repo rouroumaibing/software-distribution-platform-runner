@@ -128,3 +128,40 @@ func TestResyncAllSendsOnlyNonTerminal(t *testing.T) {
 		t.Fatalf("resync should send only the non-terminal run for this target, got %v", s.sent)
 	}
 }
+
+// 失败传播：上游 Failed 后，summary 里未成为 runnable 的下游任务是 Skipped
+// （与取消路径同语义），而不是悬空 Pending；已有 TaskRun 的任务保持原相位。
+func TestFailedPropagationSummarySkipsNeverRunnable(t *testing.T) {
+	tasks := []sdpv1alpha1.PipelineTaskSpec{
+		mkTask("boom", "s1", "parallel"),
+		mkTask("running-ok", "s2", "parallel", "boom"),
+		mkTask("after", "s2", "parallel", "running-ok"),
+	}
+	existing := map[string]*sdpv1alpha1.TaskRun{
+		"boom": {
+			Status: sdpv1alpha1.TaskRunStatus{Phase: sdpv1alpha1.TaskRunFailed},
+		},
+		"running-ok": {
+			ObjectMeta: metav1.ObjectMeta{Name: "tr-running-ok"},
+			Status:     sdpv1alpha1.TaskRunStatus{Phase: sdpv1alpha1.TaskRunRunning},
+		},
+	}
+	now := metav1.Now()
+	sums := failedPropagationSummary(tasks, existing, &now)
+	byName := map[string]sdpv1alpha1.TaskRunStatusSummary{}
+	for _, s := range sums {
+		byName[s.Name] = s
+	}
+	if byName["boom"].Phase != sdpv1alpha1.TaskRunFailed {
+		t.Fatalf("boom = %q, want Failed", byName["boom"].Phase)
+	}
+	if byName["running-ok"].Phase != sdpv1alpha1.TaskRunRunning {
+		t.Fatalf("running-ok = %q, want Running (live TaskRun keeps its phase)", byName["running-ok"].Phase)
+	}
+	if byName["after"].Phase != sdpv1alpha1.TaskRunSkipped {
+		t.Fatalf("after = %q, want Skipped", byName["after"].Phase)
+	}
+	if byName["after"].Message != "upstream task failed" {
+		t.Fatalf("after message = %q, want upstream-failed note", byName["after"].Message)
+	}
+}

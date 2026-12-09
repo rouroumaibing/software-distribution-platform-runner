@@ -126,9 +126,13 @@ func (r *PipelineRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	pr.Status.CurrentApproval = nil
 
-	// 有节点失败 -> 整个 PipelineRun 标记 Failed,停止调度新节点。
+	// 有节点失败 -> 整个 PipelineRun 标记 Failed,停止调度新节点。尚未成为
+	// runnable 的任务在 summary 层标 Skipped(与取消路径同语义:never
+	// runnable = Skipped),否则 hub 的 DAG 记账里下游永远悬在 Pending。
 	if hasFailedTask(existingByName) {
 		pr.Status.Phase = sdpv1alpha1.PipelineRunFailed
+		now := metav1.Now()
+		pr.Status.Tasks = failedPropagationSummary(pr.Spec.Tasks, existingByName, &now)
 		return ctrl.Result{}, r.updateStatus(ctx, &pr)
 	}
 
@@ -287,6 +291,27 @@ func findPendingApproval(tasks []sdpv1alpha1.PipelineTaskSpec, existing map[stri
 		}
 	}
 	return nil
+}
+
+// failedPropagationSummary rebuilds the run's task summary when the run
+// fails: tasks that never became runnable are marked Skipped (same
+// semantics as the cancel path — "never runnable" is what Skipped means),
+// so the hub's DAG ledger shows the propagation boundary instead of a
+// dangling Pending. Tasks that already have a TaskRun keep their live
+// phase — their Job may still finish and report a real terminal phase.
+func failedPropagationSummary(tasks []sdpv1alpha1.PipelineTaskSpec, existing map[string]*sdpv1alpha1.TaskRun, now *metav1.Time) []sdpv1alpha1.TaskRunStatusSummary {
+	summaries := summarizeTasks(tasks, existing, nil)
+	for i := range summaries {
+		s := &summaries[i]
+		if isTerminalTaskPhase(s.Phase) {
+			continue
+		}
+		s.Message = "upstream task failed"
+		if s.TaskRunRef == "" {
+			s.Phase = sdpv1alpha1.TaskRunSkipped
+		}
+	}
+	return summaries
 }
 
 func summarizeTasks(tasks []sdpv1alpha1.PipelineTaskSpec, existing map[string]*sdpv1alpha1.TaskRun, rollouts map[string]*sdpv1alpha1.Rollout) []sdpv1alpha1.TaskRunStatusSummary {
