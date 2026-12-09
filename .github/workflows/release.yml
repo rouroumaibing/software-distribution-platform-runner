@@ -44,9 +44,9 @@ jobs:
     needs: resolve-version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -57,14 +57,14 @@ jobs:
       # release 模式：attach 到触发的该 release
       - name: Attach to release
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: output/software-distribution-platform-runner-${{ needs.resolve-version.outputs.version }}.tar.gz
 
       # dry-run 模式：只存 workflow artifact
       - name: Upload artifact (dry-run)
         if: github.event_name != 'release'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: software-distribution-platform-runner-${{ needs.resolve-version.outputs.version }}
           path: output/*.tar.gz
