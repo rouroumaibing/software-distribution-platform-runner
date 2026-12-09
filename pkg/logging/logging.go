@@ -8,6 +8,10 @@
 //   - text（缺省）：全部走 klog 文本（与历史行为一致，增量可逆）。
 //
 // 环境变量与 hub 相同：LOG_FORMAT（text|json）、LOG_LEVEL（error|warn|info|debug）。
+// LOG_FILE 落盘（运维 exec 侧补充通道，SDP 部署默认 /var/log/sdp/runner.log）：
+// lumberjack 轮转（50MB×20×28d 压缩，与 hub 同参）+ stderr 双写——kubectl logs
+// 与部署链日志探针以 stdout 采集为准。目录不存在时自动创建；创建失败仅告警、
+// 回退纯 stderr 不阻断启动。
 // trace_id 为预留字段：运行级关联 ID 无统一注入点，缺省不输出。
 package logging
 
@@ -15,16 +19,37 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
+	"gopkg.in/natefinch/lumberjack.v2"
 	"k8s.io/klog/v2"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+// sink 是文件模式（LOG_FILE）时的输出目标；nil = 缺省 stderr。缺省态刻意
+// 不静态捕获 os.Stderr（直写点经 effectiveSink 每次现读），测试替换
+// os.Stderr 才能生效。
+var sink io.Writer
+
+func effectiveSink() io.Writer {
+	if sink != nil {
+		return sink
+	}
+	return os.Stderr
+}
+
+// stderrWriter 每次写入时现读 os.Stderr——静态捕获会绑死进程启动时的
+// stderr，测试替换 os.Stderr 变量即失效。
+type stderrWriter struct{}
+
+func (stderrWriter) Write(p []byte) (int, error) { return os.Stderr.Write(p) }
 
 // Init wires the logging mode. Call once at process start, before any log
 // line is emitted and before SetControllerLogger.
@@ -34,6 +59,7 @@ func Init() {
 	if lvl := os.Getenv("LOG_LEVEL"); lvl != "" {
 		_ = fs.Set("v", levelToV(lvl))
 	}
+	prepareSink()
 	if jsonEnabled() {
 		// JSON 模式：未迁移路径（启动期 klog 直写）也统一行格式；
 		// Infof 等公开 API 则直接产出 JSON 记录。
@@ -43,10 +69,36 @@ func Init() {
 		// 写 file[当前档] 与 file[Info]——两个都是同一 writer，每条日志重复
 		// 两行；one_output=true 恢复单投递。
 		_ = fs.Set("one_output", "true")
-		klog.SetOutput(&jsonLineWriter{out: os.Stderr, component: "runner"})
+		klog.SetOutput(&jsonLineWriter{out: effectiveSink(), component: "runner"})
 		klog.LogToStderr(false)
 		AdoptStdlibLog()
+	} else if sink != nil {
+		// text 模式 + LOG_FILE：klog 需同样走双写 sink（陷阱同 JSON 模式：
+		// LogToStderr(false) + one_output=true，否则绕过 writer / 重复两行）。
+		_ = fs.Set("one_output", "true")
+		klog.SetOutput(sink)
+		klog.LogToStderr(false)
 	}
+}
+
+// prepareSink installs the stderr+lumberjack dual writer when LOG_FILE is
+// set. Failure to create the directory only warns — logging stays on stderr.
+func prepareSink() {
+	lf := os.Getenv("LOG_FILE")
+	if lf == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(lf), 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "logging: mkdir %s failed: %v — logs stay on stderr only\n", filepath.Dir(lf), err)
+		return
+	}
+	sink = io.MultiWriter(stderrWriter{}, &lumberjack.Logger{
+		Filename:   lf,
+		MaxSize:    50, // MB per file
+		MaxBackups: 20,
+		MaxAge:     28, // days
+		Compress:   true,
+	})
 }
 
 // AdoptStdlibLog redirects the stdlib default logger (log.Printf/Fatalf
@@ -60,7 +112,7 @@ func Init() {
 func AdoptStdlibLog() {
 	if jsonEnabled() {
 		log.SetFlags(0)
-		log.SetOutput(&jsonLineWriter{out: os.Stderr, component: "runner"})
+		log.SetOutput(&jsonLineWriter{out: effectiveSink(), component: "runner"})
 	}
 }
 
@@ -137,7 +189,7 @@ func emit(level, format string, args ...any) {
 		fmt.Fprintln(os.Stderr, fmt.Sprintf(format, args...))
 		return
 	}
-	_, _ = os.Stderr.Write(append(b, '\n'))
+	_, _ = effectiveSink().Write(append(b, '\n'))
 }
 
 // jsonLineWriter rewrites klog text lines into the unified JSON schema —
@@ -255,7 +307,7 @@ func (s *jsonSink) emit(level, msg, errStr string, kv []any) {
 		}
 	}
 	b, _ := json.Marshal(rec)
-	_, _ = os.Stderr.Write(append(b, '\n'))
+	_, _ = effectiveSink().Write(append(b, '\n'))
 }
 
 func errText(err error) string {

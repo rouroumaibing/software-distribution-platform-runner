@@ -3,6 +3,10 @@ namespace: sdp-workflow
 
 # O-35：json = 统一采集 schema（单行 JSON）；空 = klog 文本（兼容旧行为）。
 logFormat: ""
+# 落盘目录（LOG_FILE=<logFileDir>/runner.log，lumberjack 50MB×20×28d 压缩轮转
+# + stderr 双写）；空 = 纯 stderr（kubectl logs 采集）。Pod 内 emptyDir 随
+# 容器生命周期，运维经 kubectl exec 取文件。
+logFileDir: "/var/log/sdp"
 
 basic:
   # k8s 资源名统一用短名（镜像名才是全名）

@@ -42,6 +42,11 @@ spec:
             # 空/text = klog 文本（兼容旧行为）。
             - name: LOG_FORMAT
               value: {{ .Values.logFormat | default "" | quote }}
+            {{- if .Values.logFileDir }}
+            # 日志落盘（stderr 双写，见 values logFileDir 注释）
+            - name: LOG_FILE
+              value: {{ .Values.logFileDir }}/runner.log
+            {{- end }}
             - name: HUB_GATEWAY_URL
               value: {{ .Values.hub.gatewayUrl }}
             # hub 后端 TLS：runner 挂 CA 后凭 SSL_CERT_FILE 建立信任（gorilla 默认
@@ -128,11 +133,17 @@ spec:
               value: {{ .Values.taskDefaults.memLimit | quote }}
           image: {{ .Values.image.imageAddr }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if .Values.hub.caSecretName }}
+          {{- if or .Values.hub.caSecretName .Values.logFileDir }}
           volumeMounts:
+            {{- if .Values.hub.caSecretName }}
             - name: hub-certs
               mountPath: /etc/hub-certs
               readOnly: true
+            {{- end }}
+            {{- if .Values.logFileDir }}
+            - name: sdp-logs
+              mountPath: {{ .Values.logFileDir }}
+            {{- end }}
           {{- end }}
           resources:
             requests:
@@ -141,16 +152,22 @@ spec:
             limits:
               cpu: {{ .Values.resources.resources_cpu_limits }}
               memory: {{ .Values.resources.resources_mem_limits }}
-      {{- if .Values.hub.caSecretName }}
-      # runner 把该 CA 内容同步为 job 所在 ns 的 ConfigMap（taskrun 控制器），
-      # job Pod 挂载后凭 SSL_CERT_FILE 让 curl 信任 hub 后端 TLS（用户脚本零改动）。
+      {{- if or .Values.hub.caSecretName .Values.logFileDir }}
       volumes:
+        {{- if .Values.hub.caSecretName }}
+        # runner 把该 CA 内容同步为 job 所在 ns 的 ConfigMap（taskrun 控制器），
+        # job Pod 挂载后凭 SSL_CERT_FILE 让 curl 信任 hub 后端 TLS（用户脚本零改动）。
         - name: hub-certs
           secret:
             secretName: {{ .Values.hub.caSecretName }}
             items:
               - key: ca.crt
                 path: ca.crt
+        {{- end }}
+        {{- if .Values.logFileDir }}
+        - name: sdp-logs
+          emptyDir: {}
+        {{- end }}
       {{- end }}
       terminationGracePeriodSeconds: 30
       dnsPolicy: ClusterFirst

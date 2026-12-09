@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -111,5 +112,33 @@ func TestJSONMode_KlogInternalPath(t *testing.T) {
 	rec := mustRecord(t, out)
 	if rec["level"] != "warn" || rec["msg"] != "internal path" {
 		t.Fatalf("unexpected record: %v", rec)
+	}
+}
+
+// LOG_FILE：stderr（kubectl logs 采集）与文件（运维 exec 侧）双写都拿到
+// 同一条 JSON 记录；目录不存在时自动创建。
+func TestLogFile_DualWrite(t *testing.T) {
+	t.Setenv("LOG_FORMAT", "json")
+	dir := t.TempDir()
+	file := filepath.Join(dir, "nested", "runner.log")
+	t.Setenv("LOG_FILE", file)
+
+	Init()
+	AdoptStdlibLog()
+	out := captureStderr(t, func() { Infof("dual write %d", 7) })
+	rec := mustRecord(t, out)
+	if rec["msg"] != "dual write 7" {
+		t.Fatalf("stderr side missing record: %v", rec)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("log file not written: %v", err)
+	}
+	var fileRec map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &fileRec); err != nil {
+		t.Fatalf("file content not a JSON line: %q (%v)", data, err)
+	}
+	if fileRec["msg"] != "dual write 7" || fileRec["component"] != "runner" {
+		t.Fatalf("unexpected file record: %v", fileRec)
 	}
 }
