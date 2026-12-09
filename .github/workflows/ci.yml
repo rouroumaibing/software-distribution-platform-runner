@@ -26,6 +26,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # docs 仅用于校验本仓 redlines 生成块与产品级权威一致。
+      - uses: actions/checkout@v4
+        with:
+          repository: rouroumaibing/software-distribution-platform-docs
+          path: sdp-docs
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install governance checker deps
+        run: python -m pip install pyyaml
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -44,3 +57,6 @@ jobs:
 
       - name: CRD chart copy in sync
         run: make check-crds
+
+      - name: Governance baseline (本仓 redlines 生成块)
+        run: python sdp-docs/shared/governance/sync.py --check --repo runner --docs-root sdp-docs --workspace .
