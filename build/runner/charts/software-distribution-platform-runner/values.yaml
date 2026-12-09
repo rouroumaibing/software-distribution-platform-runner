@@ -95,3 +95,17 @@ taskDefaults:
   memRequest: 128Mi
   cpuLimit: "2"
   memLimit: 2Gi
+
+# runner /metrics 抓取（B-09）：controller-runtime 内建 metrics server 默认 :8080
+# HTTP。enabled=true 渲染 metrics svc + ServiceMonitor（前提=目标集群已装
+# prometheus-operator，CRD 缺失时 helm 部署失败，故默认 false）。port 必须与
+# 进程实际绑定端口一致（manager 未显式配置即 controller-runtime 默认 8080）。
+metrics:
+  enabled: false
+  portName: http
+  port: 8080
+  path: /metrics
+  interval: 30s
+  # ServiceMonitor 附加 label：监控栈 serviceMonitorSelector 有标签要求时注入
+  # （CCE 全栈为全捡无要求，默认空）。
+  labels: {}

@@ -1,0 +1,28 @@
+{{- if .Values.metrics.enabled }}
+# runner 指标抓取声明（ServiceMonitor → 上方 metrics svc，path=/metrics）。
+# 前提：目标集群已安装 prometheus-operator（monitoring.coreos.com/v1 ServiceMonitor
+# CRD 在位），enabled=true 而 CRD 缺失时 helm 部署失败，故默认 false。
+# runner /metrics 为 HTTP（controller-runtime 内建 server 无 TLS），scheme 固定 http。
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Values.basic.component }}-metrics
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: {{ .Values.basic.component }}
+    {{- range $k, $v := .Values.metrics.labels }}
+    {{ $k }}: {{ $v }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.basic.component }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.namespace }}
+  endpoints:
+    - port: {{ .Values.metrics.portName }}
+      path: {{ .Values.metrics.path }}
+      scheme: http
+      interval: {{ .Values.metrics.interval }}
+{{- end }}
