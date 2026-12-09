@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // Feature flags double as downgrade switches. They default to ON; set the
@@ -67,11 +68,15 @@ var (
 	registered   bool
 )
 
-// Register installs the collectors with the default Prometheus registry. Safe
-// to call multiple times (only the first takes effect).
+// Register installs the collectors. The controller-runtime metrics server
+// (default :8080) serves sigs.k8s.io/controller-runtime/pkg/metrics.Registry,
+// so collectors must be registered there to appear on /metrics — the
+// client_golang default registry is never exposed by the manager. Safe to
+// call multiple times (only the first takes effect).
 func Register() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(taskRunPhase, rolloutWeight, reconnects, failures)
+		crmetrics.Registry.MustRegister(taskRunPhase, rolloutWeight, reconnects, failures)
 		registered = true
 	})
 }
