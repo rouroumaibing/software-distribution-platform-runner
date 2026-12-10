@@ -302,45 +302,64 @@ func (r *TaskRunReconciler) maybeStreamLogs(tr *sdpv1alpha1.TaskRun) {
 			PipelineRunName: tr.Spec.PipelineRunRef,
 			TaskName:        tr.Spec.TaskName,
 		}
-		// The pod may not be scheduled yet; retry briefly before giving up.
+		// The pod may not be scheduled yet; retry before giving up. Every
+		// failed attempt is logged (sparsely) and the final give-up is loud:
+		// these paths were once completely silent (the retry loop never
+		// assigned lastErr and jobPodLog swallowed the reason), which made
+		// intermittent log loss undiagnosable from both ends.
 		var lastErr error
-		for attempt := 0; attempt < 10; attempt++ {
-			_, rc, ok := r.jobPodLog(ctx, tr)
-			if ok {
+		for attempt := 0; attempt < logStreamAttempts; attempt++ {
+			_, rc, err := r.jobPodLog(ctx, tr)
+			if err == nil {
 				streamErr := logstream.StreamLogs(ctx, rc, sender, p)
 				if streamErr != nil {
 					log.Printf("taskrun: log stream ended for %s: %v", tr.Status.JobRef, streamErr)
 				}
 				return
 			}
-			if lastErr != nil {
-				log.Printf("taskrun: waiting for pod log %s (attempt %d): %v", tr.Status.JobRef, attempt, lastErr)
+			lastErr = err
+			if attempt == 0 || attempt%5 == 4 {
+				log.Printf("taskrun: waiting for pod log %s (attempt %d/%d): %v",
+					tr.Status.JobRef, attempt+1, logStreamAttempts, lastErr)
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(2 * time.Second):
+			case <-time.After(logStreamRetryPeriod):
 			}
 		}
+		log.Printf("taskrun: ERROR gave up streaming logs for job %s after %d attempts: %v",
+			tr.Status.JobRef, logStreamAttempts, lastErr)
 	}()
 }
 
+const (
+	// logStreamAttempts × logStreamRetryPeriod ≈ 60s: the window must cover
+	// slow pod scheduling / image pulls, not just the usual sub-second path.
+	logStreamAttempts    = 20
+	logStreamRetryPeriod = 3 * time.Second
+)
+
 // jobPodLog finds the first pod belonging to the TaskRun's Job and opens its
-// log stream. Returns (podName, stream, true) on success.
-func (r *TaskRunReconciler) jobPodLog(ctx context.Context, tr *sdpv1alpha1.TaskRun) (string, io.ReadCloser, bool) {
+// log stream. The error is always populated on failure so the caller can log
+// why each attempt failed.
+func (r *TaskRunReconciler) jobPodLog(ctx context.Context, tr *sdpv1alpha1.TaskRun) (string, io.ReadCloser, error) {
 	pods, err := r.Clientset.CoreV1().Pods(tr.Spec.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + tr.Status.JobRef,
 	})
-	if err != nil || len(pods.Items) == 0 {
-		return "", nil, false
+	if err != nil {
+		return "", nil, fmt.Errorf("list pods for job %s: %w", tr.Status.JobRef, err)
+	}
+	if len(pods.Items) == 0 {
+		return "", nil, fmt.Errorf("no pod with label job-name=%s yet", tr.Status.JobRef)
 	}
 	pod := pods.Items[0]
 	req := r.Clientset.CoreV1().Pods(tr.Spec.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{})
 	rc, err := req.Stream(ctx)
 	if err != nil {
-		return "", nil, false
+		return "", nil, fmt.Errorf("open log stream for pod %s: %w", pod.Name, err)
 	}
-	return pod.Name, rc, true
+	return pod.Name, rc, nil
 }
 
 // reconcileRollout makes sure a Rollout CR exists for this Release task, then
