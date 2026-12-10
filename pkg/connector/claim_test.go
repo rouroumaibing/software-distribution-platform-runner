@@ -114,6 +114,40 @@ func TestClaimOnceRoutesByKind(t *testing.T) {
 	require.Equal(t, int32(1), atomic.LoadInt32(&rerun))
 }
 
+// TestClaimOnceRoutesAgentOp: hub-issued agent ops ride the same claim track
+// (coordination-design §2.6, Kind="agent_op") — the payload shape matches the
+// retired WS push frame, so it must land in the agentops handler, never the
+// apply path.
+func TestClaimOnceRoutesAgentOp(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(claimResponse{Jobs: []claimedJob{
+			{JobID: "op-1", Kind: "agent_op", Payload: mustJSON(t, map[string]any{"OpID": "op-1", "OpType": "exec", "Detail": "echo hi"})},
+		}})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	var applied, executed int32
+	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(json.RawMessage) error {
+		atomic.AddInt32(&applied, 1)
+		return nil
+	})
+	c.OnMessage(runnerapi.MessageAgentOp, func(p json.RawMessage) error {
+		atomic.AddInt32(&executed, 1)
+		var got map[string]any
+		require.NoError(t, json.Unmarshal(p, &got))
+		require.Equal(t, "op-1", got["OpID"])
+		return nil
+	})
+
+	n, err := c.ClaimOnce(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Equal(t, int32(1), atomic.LoadInt32(&executed))
+	require.Equal(t, int32(0), atomic.LoadInt32(&applied))
+}
+
 // TestClaimOnceSkipsUnknownKind: an unknown kind has no handler — skipped
 // with a log line (the hub already marked it dispatched; the gap is
 // observable, not silent).

@@ -217,6 +217,13 @@ func main() {
 			if err := controller.ResyncAll(context.Background(), mgr.GetClient(), conn, targetName); err != nil {
 				log.Printf("runner: resync after reconnect failed: %v", err)
 			}
+			// 首连即时 claim（§2.6）：agent op 不再走 hub 重连直推，重连期间
+			// 入队的 exec/upgrade 靠这轮 claim 立即领取，不等下一个轮询周期。
+			if n, err := conn.ClaimOnce(context.Background()); err != nil {
+				log.Printf("runner: claim after reconnect failed: %v", err)
+			} else if n > 0 {
+				log.Printf("runner: claimed %d job(s) after reconnect", n)
+			}
 		})
 
 		if err := (&controller.PipelineRunReconciler{

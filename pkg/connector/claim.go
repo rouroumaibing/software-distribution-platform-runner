@@ -28,11 +28,12 @@ func httpClaimURL(hubURL string) string {
 
 // claimedJob mirrors the hub claim endpoint response item: the job payload
 // plus its Kind (which handler consumes it) and identifiers
-// (coordination-design §2.6 目标态). Kind discriminates the durable-queue
-// job family: "apply" (run spec; also the empty legacy value), "approve",
+// (coordination-design §2.6 目标态). Kind discriminates the claimable-work
+// family: "apply" (run spec; also the empty legacy value), "approve",
 // "rollout", "rerun", "cancel" — control commands share the queue since the
 // 2026-12-10 consolidation and MUST be routed to their own handlers, not the
-// apply path.
+// apply path — and "agent_op" (hub-issued exec/upgrade operation, payload
+// shape identical to the retired WS push frame).
 type claimedJob struct {
 	JobID         string          `json:"job_id"`
 	PipelineRunID string          `json:"pipeline_run_id"`
@@ -40,7 +41,7 @@ type claimedJob struct {
 	Payload       json.RawMessage `json:"payload"`
 }
 
-// kindMessageType maps a dispatch-job Kind to the runnerproto message type
+// kindMessageType maps a claim response Kind to the runnerproto message type
 // whose registered handler consumes that payload shape.
 func kindMessageType(kind string) runnerapi.MessageType {
 	switch kind {
@@ -54,6 +55,8 @@ func kindMessageType(kind string) runnerapi.MessageType {
 		return runnerapi.MessageRerunTask
 	case "cancel":
 		return runnerapi.MessageCancelPipelineRun
+	case "agent_op":
+		return runnerapi.MessageAgentOp
 	default:
 		return ""
 	}
