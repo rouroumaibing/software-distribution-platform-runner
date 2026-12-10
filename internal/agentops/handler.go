@@ -247,7 +247,7 @@ func (h *Handler) watchJob(ctx context.Context, cs *kubernetes.Clientset, ns, jo
 		if err != nil {
 			return runnerapi.AgentOpStatusFailed, fmt.Sprintf("get job: %v", err)
 		}
-		drainLogs(ctx, cs, ns, jobName, offsets, sendChunk)
+		pods := drainLogs(ctx, cs, ns, jobName, offsets, sendChunk)
 
 		if job.Status.Succeeded > 0 {
 			return runnerapi.AgentOpStatusSucceeded, ""
@@ -257,20 +257,78 @@ func (h *Handler) watchJob(ctx context.Context, cs *kubernetes.Clientset, ns, jo
 				return runnerapi.AgentOpStatusFailed, c.Message
 			}
 		}
+		// Pull 失败快速显影（A2 v2）：拉不到镜像的 pod 停在 ImagePullBackOff，
+		// backoffLimit=0 的 Job 永远到不了 JobFailed condition，只能靠整体
+		// 超时兜底——等待循环直接把它转成带镜像名的精确 failed。
+		if img, reason := pullFailure(pods); img != "" {
+			return runnerapi.AgentOpStatusFailed, fmt.Sprintf("image pull failed: %s (%s)", img, reason)
+		}
 	}
+}
+
+// pullStuckReasons are the pod waiting reasons that mean "container never
+// started because its image/config could not be resolved". CrashLoopBackOff
+// is deliberately absent: a crashing container pulled its image fine and the
+// JobFailed condition owns that failure class.
+var pullStuckReasons = map[string]bool{
+	"ErrImagePull":               true,
+	"ImagePullBackOff":           true,
+	"CreateContainerConfigError": true,
+}
+
+// pullFailure reports the first pre-running container failure across the
+// Job's pods as (image, reason); empty strings when no pod is stuck. Pure
+// function so the envelope is unit-testable without a cluster (same pattern
+// as BuildJobSpec).
+func pullFailure(pods []corev1.Pod) (string, string) {
+	for i := range pods {
+		pod := &pods[i]
+		for j := range pod.Status.InitContainerStatuses {
+			if img, ok := stuckPullImage(pod, true, pod.Status.InitContainerStatuses[j]); ok {
+				return img, pod.Status.InitContainerStatuses[j].State.Waiting.Reason
+			}
+		}
+		for j := range pod.Status.ContainerStatuses {
+			if img, ok := stuckPullImage(pod, false, pod.Status.ContainerStatuses[j]); ok {
+				return img, pod.Status.ContainerStatuses[j].State.Waiting.Reason
+			}
+		}
+	}
+	return "", ""
+}
+
+// stuckPullImage checks one container status against pullStuckReasons and
+// resolves the failing container's image from the pod spec (status only
+// carries the container name).
+func stuckPullImage(pod *corev1.Pod, init bool, cs corev1.ContainerStatus) (string, bool) {
+	w := cs.State.Waiting
+	if w == nil || !pullStuckReasons[w.Reason] {
+		return "", false
+	}
+	containers := pod.Spec.Containers
+	if init {
+		containers = pod.Spec.InitContainers
+	}
+	for i := range containers {
+		if containers[i].Name == cs.Name {
+			return containers[i].Image, true
+		}
+	}
+	return cs.Name, true // spec missing (deleted mid-poll): report the container name
 }
 
 // drainLogs ships each pod's log bytes past the per-pod offset. Pods are
 // visited in name order so chunk order is stable across ticks. The full log
 // is re-read each tick and only the delta is sent — exec output is bounded by
 // the overall timeout, so re-read cost is proportionate and the code stays
-// restart-safe without persistent per-pod readers.
-func drainLogs(ctx context.Context, cs *kubernetes.Clientset, ns, jobName string, offsets map[string]int64, sendChunk func(stream, chunk string)) {
+// restart-safe without persistent per-pod readers. Returns the pod list so
+// the caller can reuse it for pull-failure detection without a second List.
+func drainLogs(ctx context.Context, cs *kubernetes.Clientset, ns, jobName string, offsets map[string]int64, sendChunk func(stream, chunk string)) []corev1.Pod {
 	pods, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + jobName,
 	})
 	if err != nil {
-		return // transient; retried next tick
+		return nil // transient; retried next tick
 	}
 	names := make([]string, 0, len(pods.Items))
 	for _, pod := range pods.Items {
@@ -292,6 +350,7 @@ func drainLogs(ctx context.Context, cs *kubernetes.Clientset, ns, jobName string
 			offsets[name] = int64(len(buf))
 		}
 	}
+	return pods.Items
 }
 
 func (h *Handler) image() string {
@@ -348,8 +407,61 @@ func (h *Handler) executeUpgrade(p runnerapi.AgentOpDispatchPayload, report func
 		return
 	}
 	log.Printf("agentops: upgrade op %s executing as job %s/%s (target version %s)", p.OpID, ns, created.Name, p.Detail)
-	// No wait-and-report: this pod may be replaced mid-watch. Hub-side
-	// reconciliation owns the terminal state (design §2.2 取舍).
+
+	// kubectl 镜像拉取失败快速显影（A2 v2）：拉不到 kubectl 镜像的升级 Job 永远
+	// 到不了 JobFailed condition，hub 侧只能在 15min 升级 sweep 里给出误导性的
+	// 「runner 未重连」——这里在 patch 尚未发生的阶段直接报带镜像名的精确
+	// failed（patch 未应用 ⇒ failed 语义无歧义）。容器一旦 running（拉取已过）
+	// 即退出：此后 pod 随时可能被 rollout 替换，终态归 hub 对账所有（§2.2 取舍），
+	// 本 goroutine 随 pod 替换消亡、Send 失败仅打日志。
+	watchCtx, cancel := context.WithTimeout(ctx, upgradePullWindow)
+	defer cancel()
+	h.watchUpgradePull(watchCtx, cs, ns, created.Name, report)
+}
+
+// upgradePullWindow bounds the kubectl-image pull observation window; aligned
+// with the upgrade Job's rollout timeout so the watcher never outlives the
+// rollout it is watching.
+const upgradePullWindow = 8 * time.Minute
+
+// watchUpgradePull polls the upgrade Job's pods until the kubectl container
+// starts running (pull phase passed), a pull failure is detected (precise
+// failed report), or the window closes (normal rollout takes over silently).
+func (h *Handler) watchUpgradePull(ctx context.Context, cs *kubernetes.Clientset, ns, jobName string, report func(status, message string)) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		job, err := cs.BatchV1().Jobs(ns).Get(ctx, jobName, metav1.GetOptions{})
+		if err != nil {
+			return // job gone (replaced / TTL): hub-side reconciliation owns the state
+		}
+		if job.Status.Succeeded > 0 {
+			return
+		}
+		pods, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+			LabelSelector: "job-name=" + jobName,
+		})
+		if err != nil {
+			continue // transient; retried next tick
+		}
+		if img, reason := pullFailure(pods.Items); img != "" {
+			report(runnerapi.AgentOpStatusFailed, fmt.Sprintf(
+				"upgrade aborted before patch: kubectl image pull failed: %s (%s)", img, reason))
+			return
+		}
+		for i := range pods.Items {
+			for j := range pods.Items[i].Status.ContainerStatuses {
+				if pods.Items[i].Status.ContainerStatuses[j].State.Running != nil {
+					return // pull phase passed; rollout / pod replacement owns the rest
+				}
+			}
+		}
+	}
 }
 
 // upgradeOpts resolves the self-upgrade knobs (env > defaults), kept as a
