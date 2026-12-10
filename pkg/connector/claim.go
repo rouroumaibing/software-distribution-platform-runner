@@ -66,24 +66,23 @@ type claimResponse struct {
 	Jobs []claimedJob `json:"jobs"`
 }
 
-// RunClaimPoller periodically pulls pending dispatch jobs for this target via
-// the hub's HTTP claim endpoint (POST {gateway path}/claims) and feeds each
-// payload into the locally registered apply handler. It is the pull track of
-// the dual-track delivery: the WS push stays authoritative for instant
-// delivery, the poller recovers jobs whose push failed or whose notification
-// never arrived (e.g. the runner was offline). Claim occupancy is settled
-// atomically hub-side, so the two tracks never hand out the same job twice.
+// RunClaimPoller periodically pulls claimable work for this target (dispatch
+// jobs AND agent ops — both ride the claim track since the agent-op switch)
+// via the hub's HTTP claim endpoint (POST {gateway path}/claims) and feeds
+// each payload into the locally registered handler matching its Kind. The
+// WS notify frame triggers an immediate claim round for millisecond latency;
+// this poller bounds worst-case delivery latency when the signal is lost
+// (runner offline, dead peer). Claim occupancy is settled atomically hub-side,
+// so the two triggers never hand out the same item twice.
 //
 // A zero/negative interval disables the poller.
 //
-// Role after the hub-side pending delivery pump (RunPendingDelivery, 1s
-// default): the pump recovers missed pushes within ~1s whenever the target's
-// connection is live, so this poller is a pure safety net for pathological
-// states only (stale conn-table entry, hub-side data loss). Its interval
-// bounds worst-case recovery latency, not the normal delivery path - do not
-// tune it down for latency. No jitter by design: claim is a per-target
-// indexed lookup, and the fixed period keeps aggregate poll QPS at
-// targets/interval even at scale.
+// Cadence: the notify pump (hub-side pending delivery, ~1s tick) already
+// signals promptly whenever the target's connection is live, so the fixed
+// period here bounds only the signal-lost recovery latency — do not tune it
+// down for latency. No jitter by design: claim is a per-target indexed
+// lookup, and the fixed period keeps aggregate poll QPS at targets/interval
+// even at scale.
 func (c *Client) RunClaimPoller(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		return
