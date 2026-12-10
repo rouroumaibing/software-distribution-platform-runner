@@ -159,6 +159,32 @@ func (c *Client) OnMessage(t runnerapi.MessageType, h Handler) {
 	c.handlers[t] = h
 }
 
+// NotifyJobsHandler returns the handler for the hub's "work is waiting" ping
+// (coordination-design §2.6 target state): trigger one immediate claim round
+// so a notify lands in execution within milliseconds instead of waiting for
+// the poll tick. Safe under notification storms: claims are settled
+// hub-side by MarkDispatching occupancy, so redundant rounds collapse to
+// no-ops. Returns a no-op when the consumer (apply handler) is not wired —
+// claiming before the consumer exists would drop the claimed jobs.
+func (c *Client) NotifyJobsHandler() Handler {
+	if _, ok := c.handlers[runnerapi.MessageApplyPipelineRun]; !ok {
+		return func(json.RawMessage) error { return nil }
+	}
+	return func(json.RawMessage) error {
+		go func() {
+			n, err := c.ClaimOnce(context.Background())
+			if err != nil {
+				log.Printf("connector: claim after notify failed: %v", err)
+				return
+			}
+			if n > 0 {
+				log.Printf("connector: claimed %d job(s) after notify", n)
+			}
+		}()
+		return nil
+	}
+}
+
 // OnConnect registers a callback fired on every successful (re)connection.
 // The hub already runs DrainTarget on connect; this is the Runner-side
 // counterpart that re-asserts local state upstream.

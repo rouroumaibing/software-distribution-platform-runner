@@ -249,10 +249,14 @@ func main() {
 	// restarted when the manager fails (D-01).
 	go conn.Run(ctx)
 
-	// HTTP pull-claim 轮询（coordination-design §2.6 目标态）：WS 推送之外的
-	// 兜底拉取轨，投递占坑在 hub 侧原子完成，两轨不会重复下发同一 job。
-	// SDP_CLAIM_INTERVAL=0 关闭。
+	// HTTP pull-claim 轮询（coordination-design §2.6 目标态）：claim 现在是
+	// 权威投递轨（job 载荷经 HTTP 从共享库直取，占坑原子完成）——WS 只发
+	// 轻量"有活"通知。SDP_CLAIM_INTERVAL=0 关闭轮询兜底（不建议）。
 	go conn.RunClaimPoller(ctx, envDurationOr("SDP_CLAIM_INTERVAL", 30*time.Second))
+
+	// WS "work is waiting" 通知帧：收到即触发一轮即时 claim，通知→执行延迟
+	// 从轮询周期量级降到毫秒级；帧丢失无害（轮询兜底）。
+	conn.OnMessage(sdpv1alpha1.MessageNotifyJobs, conn.NotifyJobsHandler())
 
 	log.Printf("runner for target %q starting", targetName)
 

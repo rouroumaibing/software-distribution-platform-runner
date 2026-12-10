@@ -26,12 +26,37 @@ func httpClaimURL(hubURL string) string {
 	}
 }
 
-// claimedJob mirrors the hub claim endpoint response item: the full apply
-// payload plus identifiers (coordination-design §2.6 目标态).
+// claimedJob mirrors the hub claim endpoint response item: the job payload
+// plus its Kind (which handler consumes it) and identifiers
+// (coordination-design §2.6 目标态). Kind discriminates the durable-queue
+// job family: "apply" (run spec; also the empty legacy value), "approve",
+// "rollout", "rerun", "cancel" — control commands share the queue since the
+// 2026-12-10 consolidation and MUST be routed to their own handlers, not the
+// apply path.
 type claimedJob struct {
 	JobID         string          `json:"job_id"`
 	PipelineRunID string          `json:"pipeline_run_id"`
+	Kind          string          `json:"kind"`
 	Payload       json.RawMessage `json:"payload"`
+}
+
+// kindMessageType maps a dispatch-job Kind to the runnerproto message type
+// whose registered handler consumes that payload shape.
+func kindMessageType(kind string) runnerapi.MessageType {
+	switch kind {
+	case "", "apply":
+		return runnerapi.MessageApplyPipelineRun
+	case "approve":
+		return runnerapi.MessageApproveTask
+	case "rollout":
+		return runnerapi.MessageRolloutControl
+	case "rerun":
+		return runnerapi.MessageRerunTask
+	case "cancel":
+		return runnerapi.MessageCancelPipelineRun
+	default:
+		return ""
+	}
 }
 
 type claimResponse struct {
@@ -79,13 +104,13 @@ func (c *Client) RunClaimPoller(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// ClaimOnce performs one claim round and applies every returned payload.
-// It must not touch the hub when the apply handler is not wired yet: the hub
-// marks a job dispatched as part of a successful claim, so claiming before
-// the consumer is ready would drop the job.
+// ClaimOnce performs one claim round and routes every returned payload to
+// the handler matching its Kind (apply spec or a control command). It must
+// not touch the hub when the apply handler is not wired yet: the hub marks a
+// job dispatched as part of a successful claim, so claiming before the
+// consumer is ready would drop the job.
 func (c *Client) ClaimOnce(ctx context.Context) (int, error) {
-	apply, ok := c.handlers[runnerapi.MessageApplyPipelineRun]
-	if !ok {
+	if _, ok := c.handlers[runnerapi.MessageApplyPipelineRun]; !ok {
 		return 0, nil
 	}
 
@@ -122,8 +147,20 @@ func (c *Client) ClaimOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	for i := range parsed.Jobs {
-		if err := apply(parsed.Jobs[i].Payload); err != nil {
-			log.Printf("connector: apply claimed job %s failed: %v", parsed.Jobs[i].JobID, err)
+		job := parsed.Jobs[i]
+		// Route by Kind: the apply handler for run specs (and legacy empty
+		// kinds), the matching control handler for approve/rollout/rerun/
+		// cancel. A kind without a registered handler is logged and skipped —
+		// the hub already marked the job dispatched, so re-claiming cannot
+		// recover it; the gap is observable in the log instead.
+		mt := kindMessageType(job.Kind)
+		handler, ok := c.handlers[mt]
+		if !ok || mt == "" {
+			log.Printf("connector: claimed job %s has unknown kind %q and no handler; skipped", job.JobID, job.Kind)
+			continue
+		}
+		if err := handler(job.Payload); err != nil {
+			log.Printf("connector: %s claimed job %s failed: %v", job.Kind, job.JobID, err)
 			continue
 		}
 	}

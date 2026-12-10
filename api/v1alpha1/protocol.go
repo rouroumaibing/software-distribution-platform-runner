@@ -23,6 +23,13 @@ const (
 	// MessageRolloutControl relays an operator's pause/promote/rollback
 	// command for a Release task's Rollout CR (see RolloutControlPayload).
 	MessageRolloutControl MessageType = "rollout_control"
+	// MessageNotifyJobs is the hub's lightweight "work is waiting" ping
+	// (coordination-design §2.6 target state): dispatch job payloads live in
+	// the hub's shared DB and are pulled via POST {gateway path}/claims — this
+	// frame carries no data and losing it is harmless (the claim poller
+	// bounds the extra delay). On receipt the Runner triggers an immediate
+	// claim round for near-zero notification-to-execution latency.
+	MessageNotifyJobs MessageType = "notify_jobs"
 	// MessageAgentOp dispatches one agent operation (§9.5 exec / §9.9 接入编排)
 	// to the Runner that owns the target's cluster access. The Runner executes
 	// it out-of-band and reports progress via agent_op_status / agent_op_log.

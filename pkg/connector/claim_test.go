@@ -63,6 +63,82 @@ func TestClaimOnceSkipsHubWhenHandlerMissing(t *testing.T) {
 	require.Equal(t, 0, n)
 }
 
+// TestClaimOnceRoutesByKind: control-command jobs (approve/rollout/rerun/
+// cancel) share the durable queue with run specs since the 2026-12-10
+// consolidation — the claim response's Kind field must route each payload to
+// its own handler, never to the apply path (a control payload mis-fed to the
+// apply handler would materialize a bogus PipelineRun CR).
+func TestClaimOnceRoutesByKind(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(claimResponse{Jobs: []claimedJob{
+			{JobID: "job-a", PipelineRunID: "run-a", Kind: "apply", Payload: mustJSON(t, map[string]any{"Name": "pr-x"})},
+			{JobID: "job-b", PipelineRunID: "run-b", Kind: "approve", Payload: mustJSON(t, map[string]any{"Run": "run-b"})},
+			{JobID: "job-c", PipelineRunID: "run-c", Kind: "cancel", Payload: mustJSON(t, map[string]any{"Run": "run-c"})},
+			{JobID: "job-d", PipelineRunID: "run-d", Kind: "rollout", Payload: mustJSON(t, map[string]any{"Rollout": "ro-1"})},
+			{JobID: "job-e", PipelineRunID: "run-e", Kind: "rerun", Payload: mustJSON(t, map[string]any{"Task": "build"})},
+		}})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	var applied, approved, cancelled, rolled, rerun int32
+	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(json.RawMessage) error {
+		atomic.AddInt32(&applied, 1)
+		return nil
+	})
+	c.OnMessage(runnerapi.MessageApproveTask, func(json.RawMessage) error {
+		atomic.AddInt32(&approved, 1)
+		return nil
+	})
+	c.OnMessage(runnerapi.MessageCancelPipelineRun, func(json.RawMessage) error {
+		atomic.AddInt32(&cancelled, 1)
+		return nil
+	})
+	c.OnMessage(runnerapi.MessageRolloutControl, func(json.RawMessage) error {
+		atomic.AddInt32(&rolled, 1)
+		return nil
+	})
+	c.OnMessage(runnerapi.MessageRerunTask, func(json.RawMessage) error {
+		atomic.AddInt32(&rerun, 1)
+		return nil
+	})
+
+	n, err := c.ClaimOnce(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 5, n)
+	require.Equal(t, int32(1), atomic.LoadInt32(&applied))
+	require.Equal(t, int32(1), atomic.LoadInt32(&approved))
+	require.Equal(t, int32(1), atomic.LoadInt32(&cancelled))
+	require.Equal(t, int32(1), atomic.LoadInt32(&rolled))
+	require.Equal(t, int32(1), atomic.LoadInt32(&rerun))
+}
+
+// TestClaimOnceSkipsUnknownKind: an unknown kind has no handler — skipped
+// with a log line (the hub already marked it dispatched; the gap is
+// observable, not silent).
+func TestClaimOnceSkipsUnknownKind(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(claimResponse{Jobs: []claimedJob{
+			{JobID: "job-x", PipelineRunID: "run-x", Kind: "frobnicate", Payload: mustJSON(t, map[string]any{})},
+		}})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	var applied int32
+	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(json.RawMessage) error {
+		atomic.AddInt32(&applied, 1)
+		return nil
+	})
+
+	n, err := c.ClaimOnce(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "job counts as handled by the round even when skipped")
+	require.Equal(t, int32(0), atomic.LoadInt32(&applied), "unknown kind must not reach the apply handler")
+}
+
 func TestClaimOnceToleratesUnauthorized(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
