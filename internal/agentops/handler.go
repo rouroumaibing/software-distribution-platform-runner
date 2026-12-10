@@ -1,15 +1,20 @@
 // Package agentops executes hub-dispatched agent operations (§9.5 exec,
 // UNIMPLEMENTED-MODULES-PLAN §16.5). The Runner is the direct-connect
-// executor: it receives an AgentOpDispatchPayload over the authenticated
-// gateway WS and runs the command as a Kubernetes Job — in its own cluster
-// (agent access, in-cluster credentials) or in the target cluster described
-// by the payload's kubeconfig (kubeconfig access).
+// executor: it receives an AgentOpDispatchPayload via HTTP claim from the
+// hub's shared ledger (WS carries only a lightweight notify) and runs the
+// command as a Kubernetes Job — in its own cluster (agent access, in-cluster
+// credentials) or in the target cluster described by the payload's kubeconfig
+// (kubeconfig access).
 //
-// Why a Job (steelman §16.5): a Job is K8s-native audit trail (the pod spec
-// records exactly what ran), gives timeout/backoff semantics for free
-// (batchv1), and matches the TaskRun execution model this Runner already
+// Why a Job for exec (steelman §16.5): a Job is K8s-native audit trail (the
+// pod spec records exactly what ran), gives timeout/backoff semantics for
+// free (batchv1), and matches the TaskRun execution model this Runner already
 // uses. An in-process pod-exec was rejected: it has no "which pod" answer for
-// a cluster-scoped exec request and leaves no object behind.
+// a cluster-scoped exec request and leaves no object behind. The self-upgrade
+// op is the deliberate exception (INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1): the
+// runner patches its own Deployment via client-go instead of a Job — a Job
+// would be a redundant execution layer whose idempotency/audit semantics the
+// hub ledger and K8s events already cover.
 //
 // Output streaming: pod logs are polled (not tailed) and shipped as
 // agent_op_log chunks; the hub persists them (agent_op_logs) so late SSE
@@ -27,12 +32,15 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -41,18 +49,20 @@ import (
 
 // Default execution knobs; overridable via env in cmd/runner/main.go.
 const (
-	// STATUS #22①：与 job_builder 的四个默认镜像同批入 harbor（扁平命名，
-	// sdp project）。可用 SDP_AGENT_EXEC_IMAGE（cmd/runner env 装配）覆盖。
-	DefaultImage   = "harbor.sdpworkflow.com/sdp/busybox:1.36"
+	// STATUS #22① / G-7 彻底化：exec 镜像统一为 runner 自身镜像（ubuntu 基座
+	// 内置 shell + vendored kubectl/helm/git/curl，与 runner pod 同镜像同节点
+	// → IfNotPresent 零拉取）。chart 注入 SDP_AGENT_EXEC_IMAGE = image.imageAddr
+	// （单一真源，外部 registry 形态自动跟随）；本常量仅为 chart 恒注入后的
+	// 兜底，不再指向第三方工具镜像。
+	DefaultImage   = "harbor.sdpworkflow.com/sdp/software-distribution-platform-runner:latest"
 	DefaultTimeout = 10 * time.Minute
 
-	// 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：升级 Job 用的 kubectl
-	// 镜像 + runner 自身镜像前缀（新镜像 = 前缀 + ":" + op.Detail 的版本）。
-	DefaultKubectlImage    = "harbor.sdpworkflow.com/sdp/kubectl:1.30"
+	// 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：client-go patch 形态，
+	// 升级路径零镜像依赖、零独立执行体。runner 自身镜像前缀（新镜像 = 前缀
+	// + ":" + op.Detail 的版本）。
 	DefaultRunnerImageName = "harbor.sdpworkflow.com/sdp/software-distribution-platform-runner"
 	DefaultSelfDeployment  = "runner"
 	DefaultSelfContainer   = "container-1"
-	DefaultSelfSA          = "sdp-runner"
 
 	// jobTTLSeconds removes the finished Job from the target cluster one
 	// hour after completion. The durable audit trail lives hub-side
@@ -85,32 +95,77 @@ type Handler struct {
 	// Self-upgrade knobs (INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1), wired from
 	// env in cmd/runner/main.go. SelfNamespace empty = read the in-cluster
 	// namespace file at execution time.
-	SelfNamespace    string
-	SelfDeployment   string
-	SelfContainer    string
-	SelfSA           string
-	SelfRunnerImage  string // 镜像名（不含 tag），新镜像 = SelfRunnerImage + ":" + 版本
-	SelfKubectlImage string
-	// SelfImagePullSecret: registry credential name for the upgrade Job pod
-	// (SDP_UPGRADE_IMAGE_PULL_SECRET, chart selfUpgrade.imagePullSecret).
-	SelfImagePullSecret string
+	SelfNamespace   string
+	SelfDeployment  string
+	SelfContainer   string
+	SelfRunnerImage string // 镜像名（不含 tag），新镜像 = SelfRunnerImage + ":" + 版本
 
 	// SelfUpgradeDisabled：部署方显式关闭自升级（chart runner.selfUpgrade.enabled=false
 	// 注入 SDP_UPGRADE_DISABLED=true）。关闭后收到 upgrade op 一律回 failed ——
 	// 静默忽略会让 hub 把 op 永远挂在 running、靠 15min 超时对账才收口；
 	// 显式 failed 让发起方立即知道该 target 不支持自我替换。
 	SelfUpgradeDisabled bool
+
+	// Graceful shutdown (runner/features/graceful-shutdown.md): in-flight op
+	// tracking + the shutdown flag. Handle rejects new ops once shutting
+	// down; Shutdown waits (bounded) for the in-flight ops to finish their
+	// terminal reports before the process exits.
+	shuttingDown atomic.Bool
+	inFlight     sync.WaitGroup
 }
 
 // Handle decodes and launches. Decode errors are returned (the connector
-// logs them); execution errors are reported to the hub as op status.
+// logs them); execution errors are reported to the hub as op status. Once
+// Shutdown has been requested, new ops are rejected with an explicit failed
+// report — silently dropping them would leave the hub ledger hanging until a
+// sweep picks it up.
 func (h *Handler) Handle(payload json.RawMessage) error {
 	var p runnerapi.AgentOpDispatchPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return fmt.Errorf("agentops: decode dispatch payload: %w", err)
 	}
-	go h.execute(p)
+	if h.shuttingDown.Load() {
+		h.reportDirect(p.OpID, runnerapi.AgentOpStatusFailed, "runner is shutting down")
+		return nil
+	}
+	h.inFlight.Add(1)
+	go func() {
+		defer h.inFlight.Done()
+		h.execute(p)
+	}()
 	return nil
+}
+
+// reportDirect sends one terminal status outside the per-op goroutine
+// (shutdown-rejection path).
+func (h *Handler) reportDirect(opID, status, message string) {
+	if err := h.Conn.Send(runnerapi.MessageAgentOpStatus, runnerapi.AgentOpStatusPayload{
+		OpID: opID, Status: status, Message: message,
+	}); err != nil {
+		log.Printf("agentops: report %s for op %s failed: %v", status, opID, err)
+	}
+}
+
+// Shutdown flips the shutdown flag (new ops rejected from here on) and waits
+// up to graceWindow for the in-flight ops to finish their terminal reports.
+// The window is bounded on purpose: exec ops may run up to the overall op
+// timeout (10min by default) while the pod's terminationGracePeriod is 30s —
+// ops that outlive the window are abandoned here and their terminal states
+// are owned by the hub-side sweeps (queued/dispatched/running reconcilers),
+// so nothing hangs permanently either way.
+func (h *Handler) Shutdown(graceWindow time.Duration) {
+	h.shuttingDown.Store(true)
+	done := make(chan struct{})
+	go func() {
+		h.inFlight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		log.Printf("agentops: all in-flight ops finished, clean shutdown")
+	case <-time.After(graceWindow):
+		log.Printf("agentops: shutdown grace window %s elapsed with ops still running; hub-side reconciliation owns their terminal states", graceWindow)
+	}
 }
 
 // BuildJobSpec is the pure part of execution: it turns a dispatch payload
@@ -361,13 +416,18 @@ func (h *Handler) image() string {
 }
 
 // executeUpgrade runs the self-upgrade op (INSTALL-UPGRADE-EXECUTOR-DESIGN
-// §4.1): it creates (idempotently, keyed by opID label/name) a Job in the
-// runner's own namespace whose single kubectl container patches the runner
-// Deployment image to the target version and waits for rollout. The reporter
-// goroutine dies with the replaced pod — that is EXPECTED; the hub reconciles
-// the op to its terminal state from the upgraded runner's agent_info frame
-// (RUNNER-REFLUX-SPEC §5), and the timeout reconciler judges if the new
-// runner never comes back.
+// §4.1): a client-go strategic-merge patch flips the runner Deployment's
+// image to the target version. No upgrade Job — the runner IS the executor
+// here; a Job would be a redundant layer whose idempotency/audit semantics
+// the hub ledger and K8s events already cover, and its kubectl image would
+// reintroduce a third-party tool image (G-7 彻底化裁定：零第三方工具镜像).
+// Patch failure → synchronous failed report (the pod has not been replaced,
+// so the report always lands). Patch success → silence: with multiple
+// replicas and maxUnavailable > 0 the patching pod may be killed in the
+// first rollout batch, so no wait-and-observe window can be guaranteed — the
+// hub reconciles the terminal state from the new runner's agent_info frame
+// (RUNNER-REFLUX-SPEC §5) and the 15-min upgrade sweep judges if it never
+// comes back. Idempotency is natural: re-patching the same image is a no-op.
 func (h *Handler) executeUpgrade(p runnerapi.AgentOpDispatchPayload, report func(status, message string), sendChunk func(stream, chunk string)) {
 	if h.SelfUpgradeDisabled {
 		report(runnerapi.AgentOpStatusFailed, "self-upgrade disabled on this runner (chart runner.selfUpgrade.enabled=false)")
@@ -383,113 +443,37 @@ func (h *Handler) executeUpgrade(p runnerapi.AgentOpDispatchPayload, report func
 		return
 	}
 	ns := h.selfNamespace()
+	opts := h.upgradeOpts(ns)
+	patch, err := BuildUpgradePatch(&p, opts)
+	if err != nil {
+		report(runnerapi.AgentOpStatusFailed, fmt.Sprintf("build upgrade patch: %v", err))
+		return
+	}
 	ctx := context.Background()
-
-	// Idempotency (first half): a drained/redelivered op must not stack
-	// duplicate upgrade Jobs. A pre-existing Job for this opID means "already
-	// in flight" — the pod replacement will interrupt reporting anyway.
-	existing, err := cs.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{
-		LabelSelector: "sdp.io/agent-op=" + p.OpID,
-	})
-	if err == nil && len(existing.Items) > 0 {
-		sendChunk(runnerapi.AgentOpStreamStdout, "upgrade job already in flight: "+existing.Items[0].Name+"\n")
+	if _, err := cs.AppsV1().Deployments(ns).Patch(ctx, opts.Deployment, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		report(runnerapi.AgentOpStatusFailed, fmt.Sprintf("patch deployment %s/%s: %v", ns, opts.Deployment, err))
 		return
 	}
-
-	_, job, err := BuildUpgradeJobSpec(&p, h.upgradeOpts(ns))
-	if err != nil {
-		report(runnerapi.AgentOpStatusFailed, fmt.Sprintf("build upgrade job: %v", err))
-		return
-	}
-	created, err := cs.BatchV1().Jobs(ns).Create(ctx, job, metav1.CreateOptions{})
-	if err != nil {
-		report(runnerapi.AgentOpStatusFailed, fmt.Sprintf("create upgrade job: %v", err))
-		return
-	}
-	log.Printf("agentops: upgrade op %s executing as job %s/%s (target version %s)", p.OpID, ns, created.Name, p.Detail)
-
-	// kubectl 镜像拉取失败快速显影（A2 v2）：拉不到 kubectl 镜像的升级 Job 永远
-	// 到不了 JobFailed condition，hub 侧只能在 15min 升级 sweep 里给出误导性的
-	// 「runner 未重连」——这里在 patch 尚未发生的阶段直接报带镜像名的精确
-	// failed（patch 未应用 ⇒ failed 语义无歧义）。容器一旦 running（拉取已过）
-	// 即退出：此后 pod 随时可能被 rollout 替换，终态归 hub 对账所有（§2.2 取舍），
-	// 本 goroutine 随 pod 替换消亡、Send 失败仅打日志。
-	watchCtx, cancel := context.WithTimeout(ctx, upgradePullWindow)
-	defer cancel()
-	h.watchUpgradePull(watchCtx, cs, ns, created.Name, report)
+	newImage := opts.NewImage + ":" + p.Detail
+	log.Printf("agentops: upgrade op %s patched deployment %s/%s image to %s; hub reconciliation owns the terminal state", p.OpID, ns, opts.Deployment, newImage)
+	sendChunk(runnerapi.AgentOpStreamStdout, fmt.Sprintf("deployment %s/%s image patched to %s\n", ns, opts.Deployment, newImage))
 }
 
-// upgradePullWindow bounds the kubectl-image pull observation window; aligned
-// with the upgrade Job's rollout timeout so the watcher never outlives the
-// rollout it is watching.
-const upgradePullWindow = 8 * time.Minute
-
-// watchUpgradePull polls the upgrade Job's pods until the kubectl container
-// starts running (pull phase passed), a pull failure is detected (precise
-// failed report), or the window closes (normal rollout takes over silently).
-func (h *Handler) watchUpgradePull(ctx context.Context, cs *kubernetes.Clientset, ns, jobName string, report func(status, message string)) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		job, err := cs.BatchV1().Jobs(ns).Get(ctx, jobName, metav1.GetOptions{})
-		if err != nil {
-			return // job gone (replaced / TTL): hub-side reconciliation owns the state
-		}
-		if job.Status.Succeeded > 0 {
-			return
-		}
-		pods, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
-			LabelSelector: "job-name=" + jobName,
-		})
-		if err != nil {
-			continue // transient; retried next tick
-		}
-		if img, reason := pullFailure(pods.Items); img != "" {
-			report(runnerapi.AgentOpStatusFailed, fmt.Sprintf(
-				"upgrade aborted before patch: kubectl image pull failed: %s (%s)", img, reason))
-			return
-		}
-		for i := range pods.Items {
-			for j := range pods.Items[i].Status.ContainerStatuses {
-				if pods.Items[i].Status.ContainerStatuses[j].State.Running != nil {
-					return // pull phase passed; rollout / pod replacement owns the rest
-				}
-			}
-		}
-	}
-}
-
-// upgradeOpts resolves the self-upgrade knobs (env > defaults), kept as a
-// small struct so BuildUpgradeJobSpec stays pure and unit-testable.
+// upgradeOpts resolves the self-upgrade patch knobs (env > defaults), kept as
+// a small struct so BuildUpgradePatch stays pure and unit-testable.
 type upgradeOpts struct {
-	Namespace   string
-	Deployment  string
-	Container   string
-	ServiceAcct string
-	NewImage    string
-	KubectlImg  string
-	Timeout     string
-	// ImagePullSecret names the registry credential the Job pod needs when the
-	// cluster cannot pull anonymously (private SWR/Harbor). Empty = no secret
-	// (public registry). The chart injects it from selfUpgrade.imagePullSecret.
-	ImagePullSecret string
+	Namespace  string
+	Deployment string
+	Container  string
+	NewImage   string
 }
 
 func (h *Handler) upgradeOpts(ns string) upgradeOpts {
 	return upgradeOpts{
-		Namespace:       ns,
-		Deployment:      orDefault(h.SelfDeployment, DefaultSelfDeployment),
-		Container:       orDefault(h.SelfContainer, DefaultSelfContainer),
-		ServiceAcct:     orDefault(h.SelfSA, DefaultSelfSA),
-		NewImage:        orDefault(h.SelfRunnerImage, DefaultRunnerImageName),
-		KubectlImg:      orDefault(h.SelfKubectlImage, DefaultKubectlImage),
-		Timeout:         "8m",
-		ImagePullSecret: h.SelfImagePullSecret,
+		Namespace:  ns,
+		Deployment: orDefault(h.SelfDeployment, DefaultSelfDeployment),
+		Container:  orDefault(h.SelfContainer, DefaultSelfContainer),
+		NewImage:   orDefault(h.SelfRunnerImage, DefaultRunnerImageName),
 	}
 }
 
@@ -500,58 +484,23 @@ func orDefault(v, def string) string {
 	return def
 }
 
-// BuildUpgradeJobSpec is the pure part of the self-upgrade op: a kubectl Job
-// that patches the runner Deployment to the target version and waits for the
-// rollout. Pure function (no I/O) so the envelope is unit-testable.
-func BuildUpgradeJobSpec(p *runnerapi.AgentOpDispatchPayload, o upgradeOpts) (string, *batchv1.Job, error) {
-	suffix, err := upgradeJobName(p.OpID)
-	if err != nil {
-		return "", nil, err
-	}
+// BuildUpgradePatch is the pure part of the self-upgrade op: the strategic
+// merge patch body that sets the runner container's image to name:version.
+// Pure function (no I/O) so the envelope is unit-testable (same pattern as
+// BuildJobSpec).
+func BuildUpgradePatch(p *runnerapi.AgentOpDispatchPayload, o upgradeOpts) ([]byte, error) {
 	image := o.NewImage + ":" + p.Detail
-	script := fmt.Sprintf(
-		"kubectl -n %s set image deployment/%s %s=%s && kubectl -n %s rollout status deployment/%s --timeout=%s",
-		o.Namespace, o.Deployment, o.Container, image, o.Namespace, o.Deployment, o.Timeout,
-	)
-	backoffLimit := int32(0)
-	ttl := jobTTLSeconds
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			// Deterministic name (not GenerateName): retried dispatches of the
-			// same op hit AlreadyExists instead of stacking Jobs — the second
-			// half of the opID idempotency (the first half is the label probe).
-			Name:      "sdp-upgrade-" + suffix,
-			Namespace: o.Namespace,
-			Labels: map[string]string{
-				"sdp.io/agent-op": p.OpID,
-				"sdp.io/target":   p.TargetID,
-			},
-		},
-		Spec: batchv1.JobSpec{
-			BackoffLimit:            &backoffLimit,
-			TTLSecondsAfterFinished: &ttl,
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy:      corev1.RestartPolicyNever,
-					ServiceAccountName: o.ServiceAcct,
-					Containers: []corev1.Container{{
-						Name:    "upgrade",
-						Image:   o.KubectlImg,
-						Command: []string{"sh", "-c", script},
-					}},
+	return json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []map[string]any{
+						{"name": o.Container, "image": image},
+					},
 				},
 			},
 		},
-	}
-	// Private registry (CCE SWR / self-hosted Harbor): without the pull
-	// secret the Job pod's anonymous token fetch gets 401 and the upgrade
-	// op can only die by timeout — caught live in the #1 E2E drill.
-	if o.ImagePullSecret != "" {
-		job.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{
-			{Name: o.ImagePullSecret},
-		}
-	}
-	return o.Namespace, job, nil
+	})
 }
 
 // selfNamespace resolves the runner's own namespace: explicit override wins,

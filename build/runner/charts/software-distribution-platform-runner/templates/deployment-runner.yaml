@@ -75,6 +75,10 @@ spec:
               value: {{ .Values.jobImages.helm | default .Values.image.imageAddr }}
             - name: SDP_JOB_IMAGE_KUBECTL
               value: {{ .Values.jobImages.kubectl | default .Values.image.imageAddr }}
+            # exec 镜像统一 runner 自身镜像（G-7 彻底化：零第三方工具镜像，
+            # 工具集内置 vendored kubectl/helm/git/curl；同镜像同节点零拉取）
+            - name: SDP_AGENT_EXEC_IMAGE
+              value: {{ .Values.jobImages.exec | default .Values.image.imageAddr }}
             - name: SDP_HUB_BASE_URL
               value: {{ .Values.hub.apiBaseUrl }}
             - name: SDP_HUB_API_TOKEN
@@ -93,19 +97,8 @@ spec:
               value: {{ .Values.basic.component }}
             - name: SDP_RUNNER_CONTAINER
               value: container-1
-            - name: SDP_UPGRADE_SA
-              value: sdp-runner
             - name: SDP_RUNNER_IMAGE
               value: {{ .Values.image.imageAddr | splitList ":" | first }}
-            # 自升级 Job 用 runner 自身镜像（kubectl 内置）
-            - name: SDP_UPGRADE_KUBECTL_IMAGE
-              value: {{ .Values.image.imageAddr }}
-            # 私有 registry（CCE SWR / 自建 Harbor）：升级 Job Pod 的拉取凭据。
-            # 空值 = 公开 registry 不注入；CCE 默认 default-secret。
-            {{- if .Values.selfUpgrade.imagePullSecret }}
-            - name: SDP_UPGRADE_IMAGE_PULL_SECRET
-              value: {{ .Values.selfUpgrade.imagePullSecret | quote }}
-            {{- end }}
 {{- else }}
             - name: SDP_UPGRADE_DISABLED
               value: "true"

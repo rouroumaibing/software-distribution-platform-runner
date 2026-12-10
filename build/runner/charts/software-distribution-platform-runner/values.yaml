@@ -57,27 +57,25 @@ target:
 # G-7：Job 镜像统一为 runner 自身镜像（ubuntu 基座 + 内置 shell/kubectl/helm/git/
 # curl，见 images/Dockerfile）——以下留空时模板 default 取 image.imageAddr（单一
 # 真源，随不可变 tag 走，目标集群零拉取）；特殊环境仍可显式覆盖为任意镜像。
+# exec（agent ops 用户命令环境）同轨：SDP_AGENT_EXEC_IMAGE 同 default 规则。
 jobImages:
   git: ""
   artifact: ""
   helm: ""
   kubectl: ""
+  exec: ""
 
-# 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：hub 派发 upgrade op 时，runner
-# 在自身命名空间创建「kubectl set image + rollout status」Job 自我替换，终态由
-# hub 侧 agent_info 版本对账收口（旧 Pod 终止导致 WS 中断是预期）。
+# 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：hub 派发 upgrade op 时，
+# runner 以 client-go 直接 patch 自身 Deployment 的镜像（升级 Job 已退役，
+# 无 kubectl 镜像依赖），patch 失败同步上报 failed、成功静默，终态由 hub 侧
+# agent_info 版本对账收口（旧 Pod 终止导致 WS 中断是预期）。
 # enabled=false 注入 SDP_UPGRADE_DISABLED=true：runner 对 upgrade op 显式回
 # failed（不静默、不走 in-cluster 兜底）。开启前提：
 #   ① 目标版本镜像须已推入 harbor（升级 = 换 tag，不触发任何构建）；
 #   ② SA（sdp-runner）持有本 ns deployments patch 权限（chart rbac.yaml 的
-#      ClusterRole 已含，无需追加）；
-#   ③ kubectl 升级镜像默认 harbor.sdpworkflow.com/sdp/kubectl:1.30（runner 代码
-#      默认值，可用 SDP_UPGRADE_KUBECTL_IMAGE 覆盖）。
+#      ClusterRole 已含，无需追加）。
 selfUpgrade:
   enabled: false
-  # 升级 Job Pod 的 imagePullSecret 名（私有 registry 必填，CCE 默认 default-secret；
-  # 空 = 公开 registry，Job spec 不带 imagePullSecrets）。
-  imagePullSecret: ""
 
 # canary 发布：<workload>-sdp 流量服务的 targetPort。缺省自动取 stable workload
 # 已声明的第一个容器端口，无声明时兜底 8080；显式设置即强制覆盖（端口冲突环境用）。

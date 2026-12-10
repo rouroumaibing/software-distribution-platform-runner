@@ -137,17 +137,15 @@ func main() {
 		Conn:       conn,
 		Image:      envOr("SDP_AGENT_EXEC_IMAGE", agentops.DefaultImage),
 		Timeout:    envDurationOr("SDP_AGENT_EXEC_TIMEOUT", agentops.DefaultTimeout),
-		// 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：chart values 开关
-		// runner.selfUpgrade.enabled 注入以下 env（SA 需 patch 本 ns deployment）。
-		// enabled=false 时 chart 注入 SDP_UPGRADE_DISABLED=true，runner 对
-		// upgrade op 显式回 failed 而不是靠 in-cluster 兜底。
+		// 自升级（INSTALL-UPGRADE-EXECUTOR-DESIGN §4.1）：client-go patch 形态
+		// （升级 Job 已退役），chart values 开关 runner.selfUpgrade.enabled 注入
+		// 以下 env（SA 需 patch 本 ns deployment）。enabled=false 时 chart 注入
+		// SDP_UPGRADE_DISABLED=true，runner 对 upgrade op 显式回 failed 而不是靠
+		// in-cluster 兜底。
 		SelfNamespace:       os.Getenv("SDP_RUNNER_NAMESPACE"),
 		SelfDeployment:      envOr("SDP_RUNNER_DEPLOYMENT", agentops.DefaultSelfDeployment),
 		SelfContainer:       envOr("SDP_RUNNER_CONTAINER", agentops.DefaultSelfContainer),
-		SelfSA:              envOr("SDP_UPGRADE_SA", agentops.DefaultSelfSA),
 		SelfRunnerImage:     envOr("SDP_RUNNER_IMAGE", agentops.DefaultRunnerImageName),
-		SelfKubectlImage:    envOr("SDP_UPGRADE_KUBECTL_IMAGE", agentops.DefaultKubectlImage),
-		SelfImagePullSecret: os.Getenv("SDP_UPGRADE_IMAGE_PULL_SECRET"),
 		SelfUpgradeDisabled: os.Getenv("SDP_UPGRADE_DISABLED") == "true",
 	}
 	conn.OnMessage(sdpv1alpha1.MessageAgentOp, agentOpHandler.Handle)
@@ -271,11 +269,18 @@ func main() {
 	// during a hub rollout) retries with exponential backoff instead of
 	// fatal-exiting into a CrashLoop. The connector keeps serving the whole
 	// time. Clean shutdown happens only on ctx cancellation.
+	// Graceful shutdown (runner/features/graceful-shutdown.md): every clean
+	// exit path waits (bounded) for the in-flight agent ops to finish their
+	// terminal reports before the process dies; the WS closes cleanly via
+	// the connector's ctx.Done branch. Bounded at 20s so the process always
+	// exits inside the chart's 30s terminationGracePeriodSeconds.
+	const graceWindow = 20 * time.Second
 	backoff := time.Second
 	for attempt := 1; ; attempt++ {
 		if err := startManager(ctx); err != nil {
 			if ctx.Err() != nil {
 				log.Printf("runner: manager stopped: %v", err)
+				agentOpHandler.Shutdown(graceWindow)
 				return
 			}
 			if attempt >= maxManagerStartAttempts {
@@ -284,6 +289,7 @@ func main() {
 			log.Printf("runner: manager start attempt %d failed (retrying in %s): %v", attempt, backoff, err)
 			select {
 			case <-ctx.Done():
+				agentOpHandler.Shutdown(graceWindow)
 				return
 			case <-time.After(backoff):
 			}
@@ -293,6 +299,7 @@ func main() {
 			continue
 		}
 		// startManager returned nil → ctx cancelled → clean shutdown.
+		agentOpHandler.Shutdown(graceWindow)
 		return
 	}
 }
