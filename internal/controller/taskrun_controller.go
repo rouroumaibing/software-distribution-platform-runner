@@ -129,7 +129,14 @@ func (r *TaskRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// 已经建过 Job -> 查它现在的状态,同步回 TaskRun。
 	var job batchv1.Job
 	if err := r.Get(ctx, client.ObjectKey{Namespace: tr.Spec.Namespace, Name: tr.Status.JobRef}, &job); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			// JobRef 悬空：引用的 Job 已不存在（Terminating 期间被误判重建、
+			// 或被外部删除）。吞掉 NotFound 会让 TaskRun 永远停在 Running 且
+			// 没有 Requeue；清空 JobRef 让下次 Reconcile 重建。
+			tr.Status.JobRef = ""
+			return ctrl.Result{}, r.Status().Update(ctx, &tr)
+		}
+		return ctrl.Result{}, err
 	}
 
 	switch {
@@ -186,44 +193,68 @@ func (r *TaskRunReconciler) applyApprovalIntent(ctx context.Context, tr *sdpv1al
 		return true, err
 	}
 
-	if tr.Status.Approval == nil {
-		required := int32(1)
-		if tr.Spec.ApprovalConfig != nil {
-			required = tr.Spec.ApprovalConfig.RequiredApprovals
-		}
-		tr.Status.Approval = &sdpv1alpha1.ApprovalStatus{
-			TaskName:      tr.Spec.TaskName,
-			RequestedAt:   metav1.Now(),
-			RequiredCount: required,
-		}
-	}
 	now := metav1.Now()
-	for _, d := range decisions {
-		if d.Rejected {
-			tr.Status.Approval.RejectedBy = d.Approver
-			tr.Status.Phase = sdpv1alpha1.TaskRunFailed
-			tr.Status.Message = "rejected by " + d.Approver
-			tr.Status.CompletionTime = &now
-			break
-		}
-		seen := false
-		for _, a := range tr.Status.Approval.ApprovedBy {
-			if a == d.Approver {
-				seen = true
-				break
+	err := r.retryStatusUpdate(ctx, tr, func(t *sdpv1alpha1.TaskRun) {
+		if t.Status.Approval == nil {
+			required := int32(1)
+			if t.Spec.ApprovalConfig != nil {
+				required = t.Spec.ApprovalConfig.RequiredApprovals
+			}
+			t.Status.Approval = &sdpv1alpha1.ApprovalStatus{
+				TaskName:      t.Spec.TaskName,
+				RequestedAt:   metav1.Now(),
+				RequiredCount: required,
 			}
 		}
-		if !seen {
-			tr.Status.Approval.ApprovedBy = append(tr.Status.Approval.ApprovedBy, d.Approver)
+		for _, d := range decisions {
+			if d.Rejected {
+				t.Status.Approval.RejectedBy = d.Approver
+				t.Status.Phase = sdpv1alpha1.TaskRunFailed
+				t.Status.Message = "rejected by " + d.Approver
+				t.Status.CompletionTime = &now
+				break
+			}
+			seen := false
+			for _, a := range t.Status.Approval.ApprovedBy {
+				if a == d.Approver {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				t.Status.Approval.ApprovedBy = append(t.Status.Approval.ApprovedBy, d.Approver)
+			}
 		}
+		if t.Status.Phase != sdpv1alpha1.TaskRunFailed &&
+			t.Status.Approval != nil &&
+			int32(len(t.Status.Approval.ApprovedBy)) >= t.Status.Approval.RequiredCount {
+			t.Status.Phase = sdpv1alpha1.TaskRunSucceeded
+			t.Status.Message = "approved"
+			t.Status.CompletionTime = &now
+		}
+	})
+	return true, err
+}
+
+// retryStatusUpdate applies the status mutation and retries on conflict: the
+// intent annotation was already cleared by the preceding Patch, so a
+// conflict-lost Status write would silently drop the consumed intent. On
+// conflict the object is re-read from the server and the (idempotent)
+// mutation reapplied against the fresh status.
+func (r *TaskRunReconciler) retryStatusUpdate(ctx context.Context, tr *sdpv1alpha1.TaskRun, apply func(*sdpv1alpha1.TaskRun)) error {
+	key := client.ObjectKey{Namespace: tr.Namespace, Name: tr.Name}
+	for attempt := 0; ; attempt++ {
+		apply(tr)
+		err := r.Status().Update(ctx, tr)
+		if err == nil || !apierrors.IsConflict(err) || attempt >= 2 {
+			return err
+		}
+		var fresh sdpv1alpha1.TaskRun
+		if err := r.Get(ctx, key, &fresh); err != nil {
+			return err
+		}
+		tr = &fresh
 	}
-	if tr.Status.Phase != sdpv1alpha1.TaskRunFailed &&
-		int32(len(tr.Status.Approval.ApprovedBy)) >= tr.Status.Approval.RequiredCount {
-		tr.Status.Phase = sdpv1alpha1.TaskRunSucceeded
-		tr.Status.Message = "approved"
-		tr.Status.CompletionTime = &now
-	}
-	return true, r.Status().Update(ctx, tr)
 }
 
 // applyRerunIntent consumes the rerun intent stamped by the dispatch handler:
@@ -257,17 +288,19 @@ func (r *TaskRunReconciler) applyRerunIntent(ctx context.Context, tr *sdpv1alpha
 	if operator != "" {
 		msg = "rerun requested by " + operator
 	}
-	tr.Status.Phase = sdpv1alpha1.TaskRunPending
-	tr.Status.JobRef = ""
-	tr.Status.RolloutRef = ""
-	tr.Status.PodName = ""
-	tr.Status.RetryCount = 0
-	tr.Status.ExitCode = nil
-	tr.Status.StartTime = nil
-	tr.Status.CompletionTime = nil
-	tr.Status.Message = msg
-	tr.Status.Approval = nil
-	return true, r.Status().Update(ctx, tr)
+	err := r.retryStatusUpdate(ctx, tr, func(t *sdpv1alpha1.TaskRun) {
+		t.Status.Phase = sdpv1alpha1.TaskRunPending
+		t.Status.JobRef = ""
+		t.Status.RolloutRef = ""
+		t.Status.PodName = ""
+		t.Status.RetryCount = 0
+		t.Status.ExitCode = nil
+		t.Status.StartTime = nil
+		t.Status.CompletionTime = nil
+		t.Status.Message = msg
+		t.Status.Approval = nil
+	})
+	return true, err
 }
 
 // connLogSender adapts connector.Client to logstream.Sender (B-02).

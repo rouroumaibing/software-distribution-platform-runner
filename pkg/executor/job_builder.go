@@ -14,6 +14,7 @@
 package executor
 
 import (
+	"fmt"
 	"regexp"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -219,9 +220,10 @@ func (b *JobBuilder) Build(tr *sdpv1alpha1.TaskRun) *batchv1.Job {
 
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			// Job 名固定为 taskrun-<TaskRun 名>:同一 TaskRun 重建 Job 时命中
-			// AlreadyExists,重派发不会堆叠 Job。
-			Name:      "taskrun-" + tr.Name,
+			// Job 名带 attempt 后缀：TaskRun 重试时 RetryCount>0，每个 attempt
+			// 的 Job 名唯一。固定名会撞上一个仍在 Terminating 的旧 Job（Create
+			// 命中 AlreadyExists，JobRef 指向一个即将消失的对象）。
+			Name:      jobName(tr),
 			Namespace: tr.Spec.Namespace,
 			Labels: map[string]string{
 				"sdp.io/pipeline-run": tr.Spec.PipelineRunRef,
@@ -247,6 +249,17 @@ func (b *JobBuilder) Build(tr *sdpv1alpha1.TaskRun) *batchv1.Job {
 	}
 
 	return job
+}
+
+// jobName derives the Job name for a TaskRun. The first attempt uses the
+// plain taskrun-<TaskRun> name; each retry appends the RetryCount so the
+// rebuilt Job never collides with the previous attempt's Job still going
+// through Terminating.
+func jobName(tr *sdpv1alpha1.TaskRun) string {
+	if tr.Status.RetryCount > 0 {
+		return fmt.Sprintf("taskrun-%s-r%d", tr.Name, tr.Status.RetryCount)
+	}
+	return "taskrun-" + tr.Name
 }
 
 // checkoutContainer clones Repo.URL@Repo.Ref into the shared workspace

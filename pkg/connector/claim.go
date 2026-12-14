@@ -112,7 +112,7 @@ func (c *Client) RunClaimPoller(ctx context.Context, interval time.Duration) {
 // job dispatched as part of a successful claim, so claiming before the
 // consumer is ready would drop the job.
 func (c *Client) ClaimOnce(ctx context.Context) (int, error) {
-	if _, ok := c.handlers[runnerapi.MessageApplyPipelineRun]; !ok {
+	if _, ok := c.handlerFor(runnerapi.MessageApplyPipelineRun); !ok {
 		return 0, nil
 	}
 
@@ -156,7 +156,7 @@ func (c *Client) ClaimOnce(ctx context.Context) (int, error) {
 		// the hub already marked the job dispatched, so re-claiming cannot
 		// recover it; the gap is observable in the log instead.
 		mt := kindMessageType(job.Kind)
-		handler, ok := c.handlers[mt]
+		handler, ok := c.handlerFor(mt)
 		if !ok || mt == "" {
 			log.Printf("connector: claimed job %s has unknown kind %q and no handler; skipped", job.JobID, job.Kind)
 			continue

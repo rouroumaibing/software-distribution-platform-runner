@@ -192,9 +192,10 @@ func main() {
 		}
 
 		// Register the Hub -> Runner message handlers against the *current*
-		// manager's client. Re-registering (rather than mutating) is safe:
-		// the handler map is keyed by message type, overwriting the prior
-		// attempt's handlers which are now tied to a stopped manager.
+		// manager's client. Re-registering overwrites the prior attempt's
+		// handlers (keyed by message type, now tied to a stopped manager);
+		// the connector's handler map is mutex-guarded, so re-registration
+		// races neither readLoop dispatch nor HTTP claim routing.
 		applyHandler := &dispatch.ApplyHandler{Client: mgr.GetClient(), TargetName: targetName}
 		conn.OnMessage(sdpv1alpha1.MessageApplyPipelineRun, applyHandler.Handle)
 		approveHandler := &dispatch.ApproverHandler{Client: mgr.GetClient()}

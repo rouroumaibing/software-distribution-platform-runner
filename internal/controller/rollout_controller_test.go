@@ -8,6 +8,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -199,5 +200,38 @@ func TestPromoteAndRollbackClearPauseTiming(t *testing.T) {
 		if got.Status.PauseStartTime != nil || got.Status.PauseStepIndex != 0 {
 			t.Errorf("%s: pause timing not cleared: %v/%d", action, got.Status.PauseStartTime, got.Status.PauseStepIndex)
 		}
+	}
+}
+
+// Stable 和 canary Deployment 的 selector/template 不得双向重叠：deployment
+// controller 会跳过与既有 Deployment 互选的新 Deployment，重叠会让 canary
+// 永远拿不到 pod。共享的 app label 保留在两个 pod template 上，单一
+// Service 继续按副本比路由到两侧。
+func TestStableAndCanarySelectorsDoNotOverlap(t *testing.T) {
+	ro := intentRollout()
+	stable := (&RolloutReconciler{}).buildStable(ro, 3)
+	canary := buildCanary(ro)
+
+	stableSel, err := metav1.LabelSelectorAsSelector(stable.Spec.Selector)
+	if err != nil {
+		t.Fatalf("stable selector: %v", err)
+	}
+	canarySel, err := metav1.LabelSelectorAsSelector(canary.Spec.Selector)
+	if err != nil {
+		t.Fatalf("canary selector: %v", err)
+	}
+	if stableSel.Matches(k8slabels.Set(canary.Spec.Template.Labels)) {
+		t.Fatal("stable selector must not match canary pod template")
+	}
+	if canarySel.Matches(k8slabels.Set(stable.Spec.Template.Labels)) {
+		t.Fatal("canary selector must not match stable pod template")
+	}
+	if !stableSel.Matches(k8slabels.Set(stable.Spec.Template.Labels)) ||
+		!canarySel.Matches(k8slabels.Set(canary.Spec.Template.Labels)) {
+		t.Fatal("each selector must match its own pod template")
+	}
+	if stable.Spec.Template.Labels[appLabel] != ro.Spec.WorkloadRef ||
+		canary.Spec.Template.Labels[appLabel] != ro.Spec.WorkloadRef {
+		t.Fatal("both pod templates must keep the shared app label for the Service")
 	}
 }

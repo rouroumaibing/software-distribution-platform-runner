@@ -108,8 +108,9 @@ func TestApplyApprovalIntentRecordsDecisions(t *testing.T) {
 	}
 }
 
-// Only the reconciler revives a Failed run, and a Cancelled run stays
-// cancelled regardless of the stamped intent.
+// Only the reconciler revives a run, and only Failed and Succeeded runs are
+// revivable (a rerun of a Succeeded run must reach the DAG again); a
+// Cancelled run stays cancelled regardless of the stamped intent.
 func TestApplyRerunReviveIntent(t *testing.T) {
 	ctx := context.Background()
 	scheme := commandTestScheme(t)
@@ -125,9 +126,14 @@ func TestApplyRerunReviveIntent(t *testing.T) {
 			Status: sdpv1alpha1.PipelineRunStatus{Phase: phase},
 		}
 	}
-	failed, cancelled := makePR("pr-failed", sdpv1alpha1.PipelineRunFailed), makePR("pr-cancelled", sdpv1alpha1.PipelineRunCancelled)
+	now := metav1.Now()
+	failed := makePR("pr-failed", sdpv1alpha1.PipelineRunFailed)
+	cancelled := makePR("pr-cancelled", sdpv1alpha1.PipelineRunCancelled)
+	succeeded := makePR("pr-succeeded", sdpv1alpha1.PipelineRunSucceeded)
+	succeeded.Status.CompletionTime = &now
 	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&sdpv1alpha1.PipelineRun{}).WithObjects(failed, cancelled).Build()
+		WithStatusSubresource(&sdpv1alpha1.PipelineRun{}).
+		WithObjects(failed, cancelled, succeeded).Build()
 	r := &PipelineRunReconciler{Client: c}
 
 	done, err := r.applyRerunReviveIntent(ctx, failed)
@@ -141,6 +147,21 @@ func TestApplyRerunReviveIntent(t *testing.T) {
 	}
 	if got.Annotations[sdpv1alpha1.AnnRerunRequested] != "" {
 		t.Error("revive intent must be cleared after consumption")
+	}
+
+	// A rerun of a Succeeded run must revive the run too — the rerun handler
+	// deleted the target TaskRun, and without the revival the request is
+	// silently lost.
+	done, err = r.applyRerunReviveIntent(ctx, succeeded)
+	if err != nil || !done {
+		t.Fatalf("succeeded revive done=%v err=%v", done, err)
+	}
+	_ = c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "pr-succeeded"}, &got)
+	if got.Status.Phase != sdpv1alpha1.PipelineRunRunning {
+		t.Errorf("succeeded run phase = %s, want Running", got.Status.Phase)
+	}
+	if got.Status.CompletionTime != nil {
+		t.Error("revived run must clear its completion time")
 	}
 
 	done, err = r.applyRerunReviveIntent(ctx, cancelled)

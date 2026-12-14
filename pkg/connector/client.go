@@ -7,12 +7,13 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -24,6 +25,10 @@ import (
 // Runner agree on one message format. Callers use runnerapi.MessageType and
 // the runnerapi.MessageX constants directly; this package keeps no mirror
 // constants.
+
+// ErrOutboxFull is returned by Send when the outbound queue is full; callers
+// that must not lose a frame retry it (see Send).
+var ErrOutboxFull = errors.New("connector: outbox full")
 
 // Handler processes an inbound message from the Hub. Registered per
 // MessageType by whatever wires this package up in cmd/runner/main.go —
@@ -57,8 +62,12 @@ type Client struct {
 	vendor string
 	region string
 
-	handlers  map[runnerapi.MessageType]Handler
-	onConnect OnConnectFunc
+	// handlersMu guards handlers: manager start retries re-register handlers
+	// while readLoop dispatch and HTTP claim routing read the map on other
+	// goroutines, and an unguarded concurrent map access is a fatal panic.
+	handlersMu sync.RWMutex
+	handlers   map[runnerapi.MessageType]Handler
+	onConnect  OnConnectFunc
 
 	// agentInfo is the one-shot identity frame sent right after every
 	// successful (re)connect (RUNNER-REFLUX-SPEC §5). Nil means "old runner
@@ -67,9 +76,6 @@ type Client struct {
 
 	conn   *websocket.Conn
 	outbox chan runnerapi.Message
-
-	// dropped counts frames discarded because the outbox was full (see Send).
-	dropped atomic.Uint64
 }
 
 func New(hubURL, targetName, authToken string) *Client {
@@ -154,23 +160,36 @@ func (c *Client) WithAgentInfo(info runnerapi.AgentInfoPayload) *Client {
 	return c
 }
 
-// OnMessage registers a handler for an inbound message type.
+// OnMessage registers a handler for an inbound message type. Safe to call
+// while readLoop dispatch and claim routing run on other goroutines: the
+// handler map is guarded by handlersMu.
 func (c *Client) OnMessage(t runnerapi.MessageType, h Handler) {
+	c.handlersMu.Lock()
+	defer c.handlersMu.Unlock()
 	c.handlers[t] = h
+}
+
+// handlerFor returns the handler registered for t, if any.
+func (c *Client) handlerFor(t runnerapi.MessageType) (Handler, bool) {
+	c.handlersMu.RLock()
+	defer c.handlersMu.RUnlock()
+	h, ok := c.handlers[t]
+	return h, ok
 }
 
 // NotifyJobsHandler returns the handler for the hub's "work is waiting" ping
 // (coordination-design §2.6 target state): trigger one immediate claim round
 // so a notify lands in execution within milliseconds instead of waiting for
-// the poll tick. Safe under notification storms: claims are settled
-// hub-side by MarkDispatching occupancy, so redundant rounds collapse to
-// no-ops. Returns a no-op when the consumer (apply handler) is not wired —
-// claiming before the consumer exists would drop the claimed jobs.
+// the poll tick. The consumer (apply handler) check runs on every invocation
+// — a notify wired before the manager registers its apply handler must go
+// live once that registration lands, not stay a no-op forever. Safe under
+// notification storms: claims are settled hub-side by MarkDispatching
+// occupancy, so redundant rounds collapse to no-ops.
 func (c *Client) NotifyJobsHandler() Handler {
-	if _, ok := c.handlers[runnerapi.MessageApplyPipelineRun]; !ok {
-		return func(json.RawMessage) error { return nil }
-	}
 	return func(json.RawMessage) error {
+		if _, ok := c.handlerFor(runnerapi.MessageApplyPipelineRun); !ok {
+			return nil
+		}
 		go func() {
 			n, err := c.ClaimOnce(context.Background())
 			if err != nil {
@@ -194,11 +213,14 @@ func (c *Client) OnConnect(fn OnConnectFunc) {
 
 // Send queues a message for delivery to the Hub; safe to call from
 // multiple goroutines (e.g. several TaskRun reconciles reporting status
-// concurrently). Non-blocking: when the outbox is full the frame is
-// dropped and counted, never parked on — every frame this client emits is
-// best-effort telemetry (status/log/heartbeat/agent_info) and a reconnect
-// re-asserts state via the OnConnect resync (C-05), so blocking here would
-// pile up goroutines on every report path during a connection stall.
+// concurrently). Non-blocking: when the outbox is full it returns
+// ErrOutboxFull instead of parking the caller — every report path in the
+// process (reconcile loops, log tailing, op executors) shares this channel,
+// and blocking here would pile up goroutines during a connection stall.
+// A full outbox is a transient window (the pump drains it as soon as the
+// connection serves a write), so terminal-state senders retry; fire-and-
+// forget telemetry (heartbeat, log chunks) may drop a frame, and the
+// OnConnect resync (C-05) re-asserts non-terminal state after a reconnect.
 func (c *Client) Send(t runnerapi.MessageType, payload any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -208,11 +230,7 @@ func (c *Client) Send(t runnerapi.MessageType, payload any) error {
 	case c.outbox <- runnerapi.Message{Type: t, Payload: raw}:
 		return nil
 	default:
-		n := c.dropped.Add(1)
-		if n == 1 || n%100 == 0 {
-			log.Printf("connector: outbox full, dropped %s frame (total dropped: %d)", t, n)
-		}
-		return nil
+		return ErrOutboxFull
 	}
 }
 
@@ -317,7 +335,7 @@ func (c *Client) readLoop(conn *websocket.Conn, errCh chan<- error) {
 			errCh <- err
 			return
 		}
-		handler, ok := c.handlers[msg.Type]
+		handler, ok := c.handlerFor(msg.Type)
 		if !ok {
 			log.Printf("connector: no handler registered for message type %q", msg.Type)
 			continue

@@ -47,6 +47,9 @@ const defaultRolloutReplicas int32 = 2
 
 const (
 	appLabel         = "app"
+	roleLabel        = "sdp.io/role"
+	roleStable       = "stable"
+	roleCanary       = "canary"
 	rolloutLabel     = "sdp.io/rollout"
 	managedByLabel   = "sdp.io/managed"
 	managedByRollout = "rollout"
@@ -324,6 +327,12 @@ func (r *RolloutReconciler) getStable(ctx context.Context, ro *sdpv1alpha1.Rollo
 	return &dep
 }
 
+// buildStable constructs the stable Deployment. The stable and canary
+// Deployments must not overlap selectors in either direction — the deployment
+// controller skips syncing any newer Deployment whose selector matches the
+// other's pod template labels — so each workload pins its own role value in
+// both its selector and its pod template. The shared app label is kept on
+// both pod templates so the single <workload>-sdp Service routes to both.
 func (r *RolloutReconciler) buildStable(ro *sdpv1alpha1.Rollout, replicas int32) *appsv1.Deployment {
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -331,15 +340,16 @@ func (r *RolloutReconciler) buildStable(ro *sdpv1alpha1.Rollout, replicas int32)
 			Namespace: ro.Namespace,
 			Labels: map[string]string{
 				appLabel:       ro.Spec.WorkloadRef,
+				roleLabel:      roleStable,
 				rolloutLabel:   ro.Spec.WorkloadRef,
 				managedByLabel: managedByRollout,
 			},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabel: ro.Spec.WorkloadRef}},
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabel: ro.Spec.WorkloadRef, roleLabel: roleStable}},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabel: ro.Spec.WorkloadRef}},
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabel: ro.Spec.WorkloadRef, roleLabel: roleStable}},
 				Spec: corev1.PodSpec{
 					Containers:       []corev1.Container{{Name: "app", Image: ro.Spec.StableImage}},
 					ImagePullSecrets: rolloutPullSecrets(),
@@ -360,28 +370,7 @@ func (r *RolloutReconciler) ensureCanary(ctx context.Context, ro *sdpv1alpha1.Ro
 		log.Printf("rollout: get canary failed: %v", err)
 		return nil
 	}
-	dep = appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ro.Namespace,
-			Labels: map[string]string{
-				appLabel:       ro.Spec.WorkloadRef,
-				rolloutLabel:   ro.Spec.WorkloadRef,
-				managedByLabel: managedByRollout,
-			},
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: int32Ptr(0),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabel: ro.Spec.WorkloadRef}},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabel: ro.Spec.WorkloadRef}},
-				Spec: corev1.PodSpec{
-					Containers:       []corev1.Container{{Name: "app", Image: ro.Spec.CanaryImage}},
-					ImagePullSecrets: rolloutPullSecrets(),
-				},
-			},
-		},
-	}
+	dep = *buildCanary(ro)
 	if err := controllerutil.SetControllerReference(ro, &dep, r.Scheme()); err != nil {
 		log.Printf("rollout: set owner on canary failed: %v", err)
 	}
@@ -390,6 +379,36 @@ func (r *RolloutReconciler) ensureCanary(ctx context.Context, ro *sdpv1alpha1.Ro
 		return nil
 	}
 	return &dep
+}
+
+// buildCanary constructs the canary Deployment. Its selector and pod template
+// carry the canary role value, disjoint from the stable Deployment's
+// selector/template in both directions (see buildStable); the shared app
+// label keeps the single <workload>-sdp Service routing to both.
+func buildCanary(ro *sdpv1alpha1.Rollout) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      ro.Spec.WorkloadRef + "-canary",
+			Namespace: ro.Namespace,
+			Labels: map[string]string{
+				appLabel:       ro.Spec.WorkloadRef,
+				roleLabel:      roleCanary,
+				rolloutLabel:   ro.Spec.WorkloadRef,
+				managedByLabel: managedByRollout,
+			},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: int32Ptr(0),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{appLabel: ro.Spec.WorkloadRef, roleLabel: roleCanary}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabel: ro.Spec.WorkloadRef, roleLabel: roleCanary}},
+				Spec: corev1.PodSpec{
+					Containers:       []corev1.Container{{Name: "app", Image: ro.Spec.CanaryImage}},
+					ImagePullSecrets: rolloutPullSecrets(),
+				},
+			},
+		},
+	}
 }
 
 // ensureService creates a single ClusterIP Service that selects both the

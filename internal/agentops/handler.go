@@ -124,11 +124,16 @@ func (h *Handler) Handle(payload json.RawMessage) error {
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return fmt.Errorf("agentops: decode dispatch payload: %w", err)
 	}
+	// Count first, then check the shutdown flag: checking first would race a
+	// concurrent Shutdown (flag set between the check and the count) and
+	// leave one in-flight op unaccounted for in the wait. An op rejected by
+	// the flag releases its count immediately.
+	h.inFlight.Add(1)
 	if h.shuttingDown.Load() {
+		h.inFlight.Done()
 		h.reportDirect(p.OpID, runnerapi.AgentOpStatusFailed, "runner is shutting down")
 		return nil
 	}
-	h.inFlight.Add(1)
 	go func() {
 		defer h.inFlight.Done()
 		h.execute(p)

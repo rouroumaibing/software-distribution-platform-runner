@@ -197,3 +197,63 @@ func TestEvaluateBelowThresholdWithoutAutoRollbackProgresses(t *testing.T) {
 		t.Fatalf("expected Progressing below threshold, got %s", d.Phase)
 	}
 }
+
+// A rollout mid-rollback stays pinned at 0% canary — the step walk must not
+// scale the failed canary back up or reset the failure count — and ends as
+// terminal RolledBack once the canary Deployment has fully scaled down.
+func TestRollbackHoldsUntilCanaryScaledDown(t *testing.T) {
+	ro := mkRollout()
+	ro.Status.Phase = sdpv1alpha1.RolloutRollingBack
+	ro.Status.CurrentWeight = 50
+	ro.Status.ConsecutiveFailures = 3
+
+	// Canary still terminating (pods available, desired 0): hold at 0%.
+	d := Evaluate(ro, 1, 0, 4, false)
+	if d.Phase != sdpv1alpha1.RolloutRollingBack {
+		t.Fatalf("mid-rollback must hold RollingBack, got %s", d.Phase)
+	}
+	if d.CurrentWeight != 0 || d.CanaryReplicas != 0 || d.StableReplicas != 4 {
+		t.Fatalf("rollback hold must pin 0%% canary / all stable: %+v", d)
+	}
+	if d.ConsecutiveFailures != 3 {
+		t.Fatalf("rollback hold must keep the failure count, got %d", d.ConsecutiveFailures)
+	}
+
+	// Canary fully scaled down: terminal RolledBack.
+	d = Evaluate(ro, 0, 0, 4, false)
+	if d.Phase != sdpv1alpha1.RolloutRolledBack {
+		t.Fatalf("scaled-down canary must end RolledBack, got %s", d.Phase)
+	}
+	if d.CurrentWeight != 0 || d.CanaryReplicas != 0 {
+		t.Fatalf("rollback completion must keep 0%% canary: %+v", d)
+	}
+}
+
+// A positive weight that rounds down to zero pods (5% of 2 replicas) must
+// floor at one canary pod — otherwise the health gate waits forever on a
+// canary that can never exist. Weight 0 stays at 0 pods.
+func TestLowWeightFloorsAtOneCanaryReplica(t *testing.T) {
+	w := int32(5)
+	ro := mkRollout()
+	ro.Spec.Steps = []sdpv1alpha1.CanaryStep{{SetWeight: &w}}
+
+	d := Evaluate(ro, 0, 0, 2, false)
+	if d.CurrentWeight != 5 || d.CanaryReplicas != 1 || d.StableReplicas != 1 {
+		t.Fatalf("5%% of 2 replicas must floor at 1 canary pod: %+v", d)
+	}
+
+	// At the floored weight, a healthy single canary pod advances the walk.
+	ro.Status.CurrentWeight = 5
+	d = Evaluate(ro, 1, 1, 2, true)
+	if d.CurrentStepIndex != 1 {
+		t.Fatalf("healthy floored canary must advance, got step %d", d.CurrentStepIndex)
+	}
+
+	zero := int32(0)
+	ro.Status.CurrentWeight = 0
+	ro.Spec.Steps = []sdpv1alpha1.CanaryStep{{SetWeight: &zero}}
+	d = Evaluate(ro, 0, 0, 2, false)
+	if d.CanaryReplicas != 0 {
+		t.Fatalf("weight 0 must keep 0 canary pods, got %d", d.CanaryReplicas)
+	}
+}

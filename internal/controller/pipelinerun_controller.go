@@ -9,7 +9,10 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +37,13 @@ type PipelineRunReconciler struct {
 	// the Hub can attribute the update (the Hub ultimately keys on the
 	// connection's resolved target UUID, not this string).
 	TargetName string
+
+	// statusQueue holds outbound status frames in reconcile order. Per-
+	// reconcile goroutines enqueued frames in goroutine-scheduling order,
+	// letting a stale Running frame reach the hub after the terminal one;
+	// one sender goroutine drains this queue FIFO (see statusSender).
+	statusQueue chan *sdpv1alpha1.StatusUpdatePayload
+	senderMu    sync.Mutex
 }
 
 // updateStatus persists the PipelineRun status and, if a Hub connection is
@@ -48,8 +58,10 @@ func (r *PipelineRunReconciler) updateStatus(ctx context.Context, pr *sdpv1alpha
 }
 
 // reportStatus best-effort streams the current PipelineRun phase + per-task
-// summary to the Hub. Runs in a goroutine so a slow/unavailable connection
-// never blocks the reconcile loop.
+// summary to the Hub. The frame is pushed synchronously into a FIFO queue so
+// the outbound order matches reconcile order (reconciles of one key are
+// serialized), and the push never blocks the reconcile: a full queue evicts
+// the oldest pending frame, keeping the freshest snapshot.
 func (r *PipelineRunReconciler) reportStatus(pr *sdpv1alpha1.PipelineRun) {
 	if r.Conn == nil {
 		return
@@ -64,12 +76,56 @@ func (r *PipelineRunReconciler) reportStatus(pr *sdpv1alpha1.PipelineRun) {
 		CompletionTime:       pr.Status.CompletionTime,
 		Tasks:                pr.Status.Tasks,
 	}
-	go func() {
-		if err := r.Conn.Send(sdpv1alpha1.MessageStatusUpdate, payload); err != nil {
-			log.Printf("pipelinerun: status send failed: %v", err)
+	r.senderMu.Lock()
+	if r.statusQueue == nil {
+		r.statusQueue = make(chan *sdpv1alpha1.StatusUpdatePayload, statusQueueSize)
+		go r.statusSender()
+	}
+	q := r.statusQueue
+	r.senderMu.Unlock()
+	select {
+	case q <- payload:
+	default:
+		select {
+		case <-q:
+		default:
 		}
-	}()
+		select {
+		case q <- payload:
+		default:
+		}
+	}
 }
+
+// statusSender drains the FIFO queue and delivers each frame to the hub,
+// retrying frames the connector refused (full outbox) without changing their
+// position, so ordering is preserved and a terminal frame is not dropped on
+// a transient backpressure window. A frame whose retries are exhausted is
+// logged and dropped; the hub-side terminal-state guard is the backstop.
+func (r *PipelineRunReconciler) statusSender() {
+	for payload := range r.statusQueue {
+		var err error
+		for attempt := 0; attempt < statusSendAttempts; attempt++ {
+			if attempt > 0 {
+				time.Sleep(statusSendBackoff << (attempt - 1))
+			}
+			err = r.Conn.Send(sdpv1alpha1.MessageStatusUpdate, payload)
+			if err == nil || !errors.Is(err, connector.ErrOutboxFull) {
+				break
+			}
+		}
+		if err != nil {
+			log.Printf("pipelinerun: status send failed for %s/%s after %d attempts: %v",
+				payload.PipelineRunNamespace, payload.PipelineRunName, statusSendAttempts, err)
+		}
+	}
+}
+
+const (
+	statusQueueSize    = 256
+	statusSendAttempts = 5
+	statusSendBackoff  = 200 * time.Millisecond
+)
 
 func (r *PipelineRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var pr sdpv1alpha1.PipelineRun
@@ -167,9 +223,11 @@ func (r *PipelineRunReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 }
 
 // applyRerunReviveIntent consumes the rerun intent stamped by the dispatch
-// handler. A Failed run is revived to Running so the reset TaskRun gets
-// rescheduled; a Cancelled run stays cancelled. The handler never writes
-// PipelineRun status — it only stamps this intent.
+// handler. Failed and Succeeded runs are both revived to Running so the reset
+// TaskRun gets rescheduled — the rerun handler deleted the target TaskRun
+// (and downstream), and without a revive a rerun of a Succeeded run would be
+// consumed silently. A Cancelled run stays cancelled. The handler never
+// writes PipelineRun status — it only stamps this intent.
 func (r *PipelineRunReconciler) applyRerunReviveIntent(ctx context.Context, pr *sdpv1alpha1.PipelineRun) (bool, error) {
 	if pr.Annotations[sdpv1alpha1.AnnRerunRequested] != "true" {
 		return false, nil
@@ -181,7 +239,7 @@ func (r *PipelineRunReconciler) applyRerunReviveIntent(ctx context.Context, pr *
 	if err := r.Patch(ctx, pr, client.MergeFrom(base)); err != nil {
 		return true, err
 	}
-	if pr.Status.Phase != sdpv1alpha1.PipelineRunFailed {
+	if pr.Status.Phase != sdpv1alpha1.PipelineRunFailed && pr.Status.Phase != sdpv1alpha1.PipelineRunSucceeded {
 		return true, nil
 	}
 	pr.Status.Phase = sdpv1alpha1.PipelineRunRunning

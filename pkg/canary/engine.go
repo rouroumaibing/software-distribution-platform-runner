@@ -47,6 +47,36 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 	spec := ro.Spec
 	status := ro.Status
 
+	// Mid-rollback hold: once a health rollback starts, the step walk must
+	// not resume — the "scaling to weight" branch below would scale the
+	// failed canary straight back up and the failure count would reset, so a
+	// failing canary would flap between rollback and scale-up forever. The
+	// rollback stays pinned at 0% canary until the canary Deployment has
+	// fully scaled down, then it ends as terminal RolledBack.
+	if status.Phase == sdpv1alpha1.RolloutRollingBack {
+		if canaryDesired <= 0 && canaryReady <= 0 {
+			return Decision{
+				Phase:               sdpv1alpha1.RolloutRolledBack,
+				CurrentStepIndex:    status.CurrentStepIndex,
+				CurrentWeight:       0,
+				CanaryReplicas:      0,
+				StableReplicas:      totalReplicas,
+				ConsecutiveFailures: status.ConsecutiveFailures,
+				Message:             "rollback complete",
+			}
+		}
+		return Decision{
+			Phase:               sdpv1alpha1.RolloutRollingBack,
+			CurrentStepIndex:    status.CurrentStepIndex,
+			CurrentWeight:       0,
+			CanaryReplicas:      0,
+			StableReplicas:      totalReplicas,
+			ConsecutiveFailures: status.ConsecutiveFailures,
+			RequeueAfter:        healthInterval(spec),
+			Message:             "rolling back to 0% canary",
+		}
+	}
+
 	// All steps consumed: the rollout is complete. Keep the last weight so
 	// the canary stays at whatever the final step set.
 	if status.CurrentStepIndex >= int32(len(spec.Steps)) {
@@ -54,8 +84,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 			Phase:            sdpv1alpha1.RolloutHealthy,
 			CurrentStepIndex: status.CurrentStepIndex,
 			CurrentWeight:    status.CurrentWeight,
-			CanaryReplicas:   weightReplicas(status.CurrentWeight, totalReplicas),
-			StableReplicas:   totalReplicas - weightReplicas(status.CurrentWeight, totalReplicas),
+			CanaryReplicas:   effectiveCanaryReplicas(status.CurrentWeight, totalReplicas),
+			StableReplicas:   totalReplicas - effectiveCanaryReplicas(status.CurrentWeight, totalReplicas),
 			Message:          "all steps complete",
 		}
 	}
@@ -73,8 +103,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 			Phase:            sdpv1alpha1.RolloutPaused,
 			CurrentStepIndex: status.CurrentStepIndex,
 			CurrentWeight:    status.CurrentWeight,
-			CanaryReplicas:   weightReplicas(status.CurrentWeight, totalReplicas),
-			StableReplicas:   totalReplicas - weightReplicas(status.CurrentWeight, totalReplicas),
+			CanaryReplicas:   effectiveCanaryReplicas(status.CurrentWeight, totalReplicas),
+			StableReplicas:   totalReplicas - effectiveCanaryReplicas(status.CurrentWeight, totalReplicas),
 			Message:          "paused at step",
 		}
 		if step.Pause.Duration != nil {
@@ -96,8 +126,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 			Phase:            sdpv1alpha1.RolloutProgressing,
 			CurrentStepIndex: status.CurrentStepIndex + 1,
 			CurrentWeight:    status.CurrentWeight,
-			CanaryReplicas:   weightReplicas(status.CurrentWeight, totalReplicas),
-			StableReplicas:   totalReplicas - weightReplicas(status.CurrentWeight, totalReplicas),
+			CanaryReplicas:   effectiveCanaryReplicas(status.CurrentWeight, totalReplicas),
+			StableReplicas:   totalReplicas - effectiveCanaryReplicas(status.CurrentWeight, totalReplicas),
 			Message:          "step had no setWeight/pause, skipping",
 		}
 	}
@@ -111,8 +141,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 			Phase:            sdpv1alpha1.RolloutProgressing,
 			CurrentStepIndex: status.CurrentStepIndex,
 			CurrentWeight:    target,
-			CanaryReplicas:   weightReplicas(target, totalReplicas),
-			StableReplicas:   totalReplicas - weightReplicas(target, totalReplicas),
+			CanaryReplicas:   effectiveCanaryReplicas(target, totalReplicas),
+			StableReplicas:   totalReplicas - effectiveCanaryReplicas(target, totalReplicas),
 			RequeueAfter:     healthInterval(spec),
 			Message:          "scaling to weight",
 		}
@@ -147,8 +177,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 				Phase:               sdpv1alpha1.RolloutFailed,
 				CurrentStepIndex:    status.CurrentStepIndex,
 				CurrentWeight:       target,
-				CanaryReplicas:      weightReplicas(target, totalReplicas),
-				StableReplicas:      totalReplicas - weightReplicas(target, totalReplicas),
+				CanaryReplicas:      effectiveCanaryReplicas(target, totalReplicas),
+				StableReplicas:      totalReplicas - effectiveCanaryReplicas(target, totalReplicas),
 				ConsecutiveFailures: cf,
 				Message:             "health check failed past threshold, rollout failed",
 			}
@@ -157,8 +187,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 			Phase:               sdpv1alpha1.RolloutProgressing,
 			CurrentStepIndex:    status.CurrentStepIndex,
 			CurrentWeight:       target,
-			CanaryReplicas:      weightReplicas(target, totalReplicas),
-			StableReplicas:      totalReplicas - weightReplicas(target, totalReplicas),
+			CanaryReplicas:      effectiveCanaryReplicas(target, totalReplicas),
+			StableReplicas:      totalReplicas - effectiveCanaryReplicas(target, totalReplicas),
 			ConsecutiveFailures: cf,
 			RequeueAfter:        healthInterval(spec),
 			Message:             "waiting for canary health",
@@ -177,8 +207,8 @@ func Evaluate(ro *sdpv1alpha1.Rollout, canaryReady, canaryDesired, totalReplicas
 		Phase:               sdpv1alpha1.RolloutProgressing,
 		CurrentStepIndex:    status.CurrentStepIndex + 1,
 		CurrentWeight:       nextWeight,
-		CanaryReplicas:      weightReplicas(nextWeight, totalReplicas),
-		StableReplicas:      totalReplicas - weightReplicas(nextWeight, totalReplicas),
+		CanaryReplicas:      effectiveCanaryReplicas(nextWeight, totalReplicas),
+		StableReplicas:      totalReplicas - effectiveCanaryReplicas(nextWeight, totalReplicas),
 		ConsecutiveFailures: 0,
 		RequeueAfter:        healthInterval(spec),
 		Message:             "healthy at weight, advancing",
@@ -204,6 +234,18 @@ func weightReplicas(weight, total int32) int32 {
 		return 0
 	}
 	return int32((int64(weight) * int64(total)) / 100)
+}
+
+// effectiveCanaryReplicas converts a canary weight into a pod count. A
+// positive weight that rounds down to zero (e.g. 5% of 2 replicas) would
+// leave the canary at 0 pods and the health gate waiting forever on a canary
+// that can never exist, so such weights floor at one canary pod; weight 0
+// (rollback) and zero-scale totals stay 0.
+func effectiveCanaryReplicas(weight, total int32) int32 {
+	if weight > 0 && total > 0 && weightReplicas(weight, total) == 0 {
+		return 1
+	}
+	return weightReplicas(weight, total)
 }
 
 func healthInterval(spec sdpv1alpha1.RolloutSpec) time.Duration {
