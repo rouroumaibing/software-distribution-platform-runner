@@ -51,6 +51,12 @@ hub:
 target:
   name: local-dev
   authToken: sdp-dev-token-2026
+  # Secret 引用变体（生产）：name 非空时经 valueFrom.secretKeyRef 注入 TARGET_AUTH_TOKEN，
+  # 明文 value 不进 PodSpec；与 hub chart gateway.tokenRef 指向同一 Secret 同一 key
+  # （gateway 配置须与 runner chart 成对修改，见 hub values gateway 段）。
+  authTokenRef:
+    name: ""
+    key: gateway-token
   vendor: kind
   region: local
 

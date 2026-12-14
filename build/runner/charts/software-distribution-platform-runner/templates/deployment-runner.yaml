@@ -57,8 +57,17 @@ spec:
             {{- end }}
             - name: TARGET_NAME
               value: {{ .Values.target.name }}
+            # Secret 引用变体（生产）：authTokenRef.name 非空时经 Secret 注入，明文 value
+            # 不进 PodSpec（与 hub chart gateway.tokenRef 成对指向同一 Secret key）。
             - name: TARGET_AUTH_TOKEN
+              {{- if .Values.target.authTokenRef.name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.target.authTokenRef.name }}
+                  key: {{ .Values.target.authTokenRef.key | default "gateway-token" }}
+              {{- else }}
               value: {{ .Values.target.authToken }}
+              {{- end }}
             # ADR-0001 首连自注册：两者都非空时随每次拨号透传（X-Target-Vendor/Region），
             # hub 对未注册 target 自动建行；置空则保持严格的 404-on-unknown 行为。
             - name: TARGET_VENDOR
