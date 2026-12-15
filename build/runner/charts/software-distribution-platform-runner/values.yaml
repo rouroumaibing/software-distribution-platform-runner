@@ -41,6 +41,9 @@ resources:
 hub:
   gatewayUrl: wss://hub.sdp-workflow.svc:8080/gateway/ws
   apiBaseUrl: https://hub.sdp-workflow.svc:8080
+  # deprecated（#29-R1）：SDP_HUB_API_TOKEN 只喂已退役的 Job env SDP_HUB_TOKEN
+  # （共享 token 桥），runner 进程自身认证走 enroll/claim，不消费此值；
+  # runner-auth 完全体（R2/D）时随 chart 窗口摘除。
   apiToken: ""
   caSecretName: hub-tls
 

@@ -18,12 +18,11 @@ func envOf(c corev1.Container) map[string]string {
 }
 
 // 制品上传契约（object-storage-switch.md §8）：JobBuilder 必须把 hub 侧
-// run 行 ID 与 API token 注入 main 容器 env，任务脚本据此调 run 作用域
-// 流式上传端点；归属解析在 hub 服务端，脚本不携带租户上下文。
-func TestMainContainerInjectsRunIDAndToken(t *testing.T) {
+// run 行 ID 注入 main 容器 env，任务脚本据此调 run 作用域流式上传端点；
+// 归属解析在 hub 服务端，脚本不携带租户上下文。
+func TestMainContainerInjectsRunIDAndBaseURL(t *testing.T) {
 	b := NewJobBuilder()
 	b.HubBaseURL = "https://hub.sdp-workflow.svc:8080"
-	b.HubAPIToken = "tok-123"
 
 	tr := &sdpv1alpha1.TaskRun{
 		Spec: sdpv1alpha1.TaskRunSpec{
@@ -40,9 +39,6 @@ func TestMainContainerInjectsRunIDAndToken(t *testing.T) {
 
 	if got := env["SDP_RUN_ID"]; got != tr.Spec.HubRunID {
 		t.Fatalf("SDP_RUN_ID = %q, want %q", got, tr.Spec.HubRunID)
-	}
-	if got := env["SDP_HUB_TOKEN"]; got != "tok-123" {
-		t.Fatalf("SDP_HUB_TOKEN = %q, want the configured API token", got)
 	}
 	if got := env["SDP_HUB_BASE_URL"]; got != b.HubBaseURL {
 		t.Fatalf("SDP_HUB_BASE_URL = %q, want %q", got, b.HubBaseURL)
@@ -80,12 +76,14 @@ func TestRunTokenInjectedIntoJobContainers(t *testing.T) {
 	if got := initEnv["SDP_RUN_ID"]; got != tr.Spec.HubRunID {
 		t.Fatalf("consume SDP_RUN_ID = %q, want %q", got, tr.Spec.HubRunID)
 	}
-	// 脚本优先级：SDP_RUN_TOKEN 先于 SDP_HUB_TOKEN；请求体带 runId。
+	// 脚本侧契约：bearer 只取 SDP_RUN_TOKEN（#29-R1 退役共享 SDP_HUB_TOKEN，
+	// 脚本不得再回退），请求体带 runId。
 	script := inits[0].Command[2]
-	runTokIdx := strings.Index(script, "SDP_RUN_TOKEN")
-	hubTokIdx := strings.Index(script, "SDP_HUB_TOKEN")
-	if runTokIdx < 0 || hubTokIdx < 0 || runTokIdx > hubTokIdx {
-		t.Fatalf("consume script must prefer SDP_RUN_TOKEN over SDP_HUB_TOKEN:\n%s", script)
+	if !strings.Contains(script, "SDP_RUN_TOKEN") {
+		t.Fatalf("consume script must use SDP_RUN_TOKEN as its bearer:\n%s", script)
+	}
+	if strings.Contains(script, "SDP_HUB_TOKEN") {
+		t.Fatalf("consume script must not reference the retired SDP_HUB_TOKEN:\n%s", script)
 	}
 	if !strings.Contains(script, `runId`) {
 		t.Fatalf("consume script must send runId in the signing request body:\n%s", script)
@@ -103,9 +101,10 @@ func TestRunTokenInjectedIntoJobContainers(t *testing.T) {
 	}
 }
 
-// auth 关闭（无 token）时不得注入空 SDP_HUB_TOKEN：脚本侧 [ -n ] 分支
-// 依赖"缺失 = 未配置"的语义，空串会把 curl 引到 401。
-func TestMainContainerOmitsEmptyToken(t *testing.T) {
+// #29-R1 退役钉死：SDP_HUB_TOKEN 不再注入任何任务容器（main + consume），
+// 机器身份只走 per-run SDP_RUN_TOKEN；共享 token 桥的 bearer 缺口由 hub 侧
+// 响应级弃用信号（W）与 census 退出码门兜住。
+func TestHubTokenRetiredFromJobContainers(t *testing.T) {
 	b := NewJobBuilder()
 	tr := &sdpv1alpha1.TaskRun{
 		Spec: sdpv1alpha1.TaskRunSpec{
@@ -114,11 +113,15 @@ func TestMainContainerOmitsEmptyToken(t *testing.T) {
 			Type:           sdpv1alpha1.TaskTypeBuild,
 			Image:          "builder:1",
 			HubRunID:       "run-id",
+			Consumes:       []string{"artifacts/ab/app.tar.gz"},
 		},
 	}
-	env := envOf(b.Build(tr).Spec.Template.Spec.Containers[0])
-	if _, ok := env["SDP_HUB_TOKEN"]; ok {
-		t.Fatalf("SDP_HUB_TOKEN injected without HubAPIToken configured")
+	job := b.Build(tr)
+	for _, c := range append([]corev1.Container{job.Spec.Template.Spec.Containers[0]},
+		job.Spec.Template.Spec.InitContainers...) {
+		if _, ok := envOf(c)["SDP_HUB_TOKEN"]; ok {
+			t.Fatalf("retired SDP_HUB_TOKEN injected into container %q", c.Name)
+		}
 	}
 }
 

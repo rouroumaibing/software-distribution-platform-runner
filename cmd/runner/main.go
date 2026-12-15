@@ -158,7 +158,6 @@ func main() {
 		HelmImage:     envOr("SDP_JOB_IMAGE_HELM", executor.DefaultHelmImage),
 		KubectlImage:  envOr("SDP_JOB_IMAGE_KUBECTL", executor.DefaultKubectlImage),
 		HubBaseURL:    envOr("SDP_HUB_BASE_URL", "https://hub.sdp-workflow.svc:8080"),
-		HubAPIToken:   os.Getenv("SDP_HUB_API_TOKEN"),
 		HubCABundle:   readHubCABundle(os.Getenv("SDP_HUB_CA_FILE")),
 		// O-31：任务容器平台默认安全上下文 + 资源兜底。SDP_TASK_HARDEN 默认开，
 		// 显式 "false" 回退旧行为；资源默认值未配置的槽位不注入（不归零容器）。

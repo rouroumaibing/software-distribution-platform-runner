@@ -76,9 +76,6 @@ type JobBuilder struct {
 	// https://hub.sdp-workflow.svc:8080). Required for artifact upload
 	// (archive scripts call the hub themselves) and consume downloads.
 	HubBaseURL string
-	// HubAPIToken is an optional bearer token for hub API calls from job
-	// containers; empty is fine when the hub runs with auth disabled.
-	HubAPIToken string
 	// HubCABundle is the hub TLS CA (PEM). Non-empty: the TaskRun controller
 	// syncs it as a sdp-hub-ca ConfigMap in the job namespace and job pods
 	// mount it with SSL_CERT_FILE so curl-based hub calls trust the
@@ -294,20 +291,16 @@ func (b *JobBuilder) checkoutContainer(repo *sdpv1alpha1.RepoSource) corev1.Cont
 // consumeFetchScript downloads every key in $ARTIFACT_KEYS (comma-separated)
 // into $SDP_ARTIFACT_DIR via the hub's signed storage-URL endpoint (G-6).
 // runner-auth.md §4：runId（SDP_RUN_ID）随请求体声明身份，SDP_RUN_TOKEN
-// （per-run 机器 token）优先于共享 SDP_HUB_TOKEN。Consumed with a
-// curl-capable image (default curlimages/curl).
+// （per-run 机器 token）作 bearer——共享 SDP_HUB_TOKEN 已随 R1 退役，
+// 不再注入任务容器。Consumed with a curl-capable image (default
+// curlimages/curl).
 const consumeFetchScript = `set -e
 mkdir -p "$SDP_ARTIFACT_DIR"
 OLDIFS="$IFS"; IFS=','
 for key in $ARTIFACT_KEYS; do
   IFS="$OLDIFS"
   [ -n "$key" ] || continue
-  TOKEN=""
-  if [ -n "$SDP_RUN_TOKEN" ]; then
-    TOKEN="$SDP_RUN_TOKEN"
-  elif [ -n "$SDP_HUB_TOKEN" ]; then
-    TOKEN="$SDP_HUB_TOKEN"
-  fi
+  TOKEN="${SDP_RUN_TOKEN:-}"
   BODY="{\"key\":\"$key\"}"
   if [ -n "$SDP_RUN_ID" ]; then
     BODY="{\"key\":\"$key\",\"runId\":\"$SDP_RUN_ID\"}"
@@ -345,14 +338,12 @@ func (b *JobBuilder) consumeContainer(tr *sdpv1alpha1.TaskRun) corev1.Container 
 	if tr.Spec.HubRunToken != "" {
 		env = append(env, corev1.EnvVar{Name: "SDP_RUN_TOKEN", Value: tr.Spec.HubRunToken})
 	}
-	if b.HubAPIToken != "" {
-		env = append(env, corev1.EnvVar{Name: "SDP_HUB_TOKEN", Value: b.HubAPIToken})
-	}
 	// Params can feed the download script too (e.g. ${KEY} already resolved
 	// hub-side; plain $VERSION still works here).
 	env = append(env, paramsToEnv(tr.Spec.Params)...)
-	// The fetch script prefers $SDP_RUN_TOKEN, falling back to $SDP_HUB_TOKEN;
-	// only the tokens available are injected.
+	// The fetch script uses $SDP_RUN_TOKEN as its bearer; empty (hub did not
+	// mint a per-run token) is fine — the script skips the Authorization
+	// header and the bridge retirement (#29-R1) means no shared fallback.
 	return corev1.Container{
 		Name:    "fetch-artifacts",
 		Image:   b.ArtifactImage,
@@ -403,15 +394,11 @@ func (b *JobBuilder) mainContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 	}
 	// runner-auth.md §3：per-run 机器 token（制品签发端点的机器身份），
 	// 任务脚本上传走 upload-url 时以它作 bearer。空（hub 未装配）不注入。
+	// 共享 SDP_HUB_TOKEN 已随 R1 退役：机器身份只走 per-run token。
 	if tr.Spec.HubRunToken != "" {
 		env = append(env, corev1.EnvVar{Name: "SDP_RUN_TOKEN", Value: tr.Spec.HubRunToken})
 	}
 	env = append(env, tr.Spec.Env...)
-	// 鉴权开启时 hub API 需要 bearer；与 consume 容器同一 token 注入点，
-	// auth 关闭时为空、脚本侧 [ -n ] 分支自然跳过。
-	if b.HubAPIToken != "" {
-		env = append(env, corev1.EnvVar{Name: "SDP_HUB_TOKEN", Value: b.HubAPIToken})
-	}
 	env = append(env, paramsToEnv(tr.Spec.Params)...)
 
 	c := corev1.Container{
