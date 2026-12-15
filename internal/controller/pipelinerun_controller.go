@@ -383,6 +383,7 @@ func summarizeTasks(tasks []sdpv1alpha1.PipelineTaskSpec, existing map[string]*s
 		summaries = append(summaries, sdpv1alpha1.TaskRunStatusSummary{
 			Name:           t.Name,
 			TaskRunRef:     tr.Name,
+			UID:            string(tr.UID),
 			Phase:          tr.Status.Phase,
 			RetryCount:     tr.Status.RetryCount,
 			StartTime:      tr.Status.StartTime,

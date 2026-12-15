@@ -188,3 +188,78 @@ func TestRerunHandlerKeepsCancelledRunStatus(t *testing.T) {
 		t.Errorf("run phase = %s, want Cancelled (must not be revived by the handler)", got.Status.Phase)
 	}
 }
+
+// D6: a fresh per-run token in the rerun payload must be stamped onto the
+// PipelineRun spec so rebuilt TaskRuns inherit it instead of the first
+// generation's dead token. Token goes to the Spec field only, never an
+// annotation (annotations are watchable/logged surfaces).
+func TestRerunHandlerStampsFreshRunTokenOnSpec(t *testing.T) {
+	ctx := context.Background()
+	pr := &sdpv1alpha1.PipelineRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "tok1", Namespace: "ns"},
+		Spec: sdpv1alpha1.PipelineRunSpec{
+			Tasks:       []sdpv1alpha1.PipelineTaskSpec{mkTask("a", "s", "Parallel")},
+			HubRunToken: "sdp_run_OLD",
+		},
+	}
+	trA := &sdpv1alpha1.TaskRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "tok1-a", Namespace: "ns",
+			Labels: map[string]string{"sdp.io/pipeline-run": "tok1", "sdp.io/task": "a"},
+		},
+		Spec:   sdpv1alpha1.TaskRunSpec{PipelineRunRef: "tok1", TaskName: "a", Namespace: "ns", Type: sdpv1alpha1.TaskTypeBuild},
+		Status: sdpv1alpha1.TaskRunStatus{Phase: sdpv1alpha1.TaskRunFailed},
+	}
+	h := newRerunClient(pr, trA)
+	payload, _ := json.Marshal(sdpv1alpha1.RerunTaskPayload{
+		PipelineRunName: "tok1", TaskName: "a", Operator: "alice", RunToken: "sdp_run_NEW",
+	})
+	if err := h.Handle(payload); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	var got sdpv1alpha1.PipelineRun
+	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "tok1"}, &got); err != nil {
+		t.Fatalf("get pr: %v", err)
+	}
+	if got.Spec.HubRunToken != "sdp_run_NEW" {
+		t.Errorf("Spec.HubRunToken = %q, want sdp_run_NEW", got.Spec.HubRunToken)
+	}
+	for k, v := range got.Annotations {
+		if v == "sdp_run_NEW" {
+			t.Errorf("token leaked into annotation %q (never store token in annotations)", k)
+		}
+	}
+}
+
+// D6 fallback: an empty token (old hub / mint failure) must leave the
+// existing spec token untouched so the legacy path still works.
+func TestRerunHandlerKeepsOldTokenWhenPayloadEmpty(t *testing.T) {
+	ctx := context.Background()
+	pr := &sdpv1alpha1.PipelineRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "tok2", Namespace: "ns"},
+		Spec: sdpv1alpha1.PipelineRunSpec{
+			Tasks:       []sdpv1alpha1.PipelineTaskSpec{mkTask("a", "s", "Parallel")},
+			HubRunToken: "sdp_run_OLD",
+		},
+	}
+	trA := &sdpv1alpha1.TaskRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "tok2-a", Namespace: "ns",
+			Labels: map[string]string{"sdp.io/pipeline-run": "tok2", "sdp.io/task": "a"},
+		},
+		Spec:   sdpv1alpha1.TaskRunSpec{PipelineRunRef: "tok2", TaskName: "a", Namespace: "ns", Type: sdpv1alpha1.TaskTypeBuild},
+		Status: sdpv1alpha1.TaskRunStatus{Phase: sdpv1alpha1.TaskRunFailed},
+	}
+	h := newRerunClient(pr, trA)
+	payload, _ := json.Marshal(sdpv1alpha1.RerunTaskPayload{PipelineRunName: "tok2", TaskName: "a"})
+	if err := h.Handle(payload); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	var got sdpv1alpha1.PipelineRun
+	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "tok2"}, &got); err != nil {
+		t.Fatalf("get pr: %v", err)
+	}
+	if got.Spec.HubRunToken != "sdp_run_OLD" {
+		t.Errorf("Spec.HubRunToken = %q, want sdp_run_OLD (empty token must not clear spec)", got.Spec.HubRunToken)
+	}
+}

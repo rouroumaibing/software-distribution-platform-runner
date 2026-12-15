@@ -106,6 +106,13 @@ type RerunTaskPayload struct {
 	TaskName        string `json:"taskName"`
 	// Operator is the hub-resolved identity issuing the rerun (audit only).
 	Operator string `json:"operator,omitempty"`
+	// RunToken is a freshly minted per-run token for this rerun generation
+	// (D6). The hub mints it at rerun acceptance; the runner writes it back
+	// to pr.Spec.HubRunToken so rebuilt TaskRuns inherit the new identity
+	// instead of the first generation's dead/expiring token. Optional: an
+	// old hub or a mint failure leaves it empty, and the runner keeps the
+	// existing token (legacy fallback).
+	RunToken string `json:"runToken,omitempty"`
 }
 
 // CancelPipelineRunPayload is the Hub -> Runner envelope carried by

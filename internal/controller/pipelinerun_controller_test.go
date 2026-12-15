@@ -165,3 +165,27 @@ func TestFailedPropagationSummarySkipsNeverRunnable(t *testing.T) {
 		t.Fatalf("after message = %q, want upstream-failed note", byName["after"].Message)
 	}
 }
+
+// Generation identity: summarizeTasks must carry the TaskRun CR UID into the
+// status frame so the hub can tell an old-generation tail frame from the
+// current execution. A task with no CR yet (pending) reports an empty UID.
+func TestSummarizeTasksCarriesUID(t *testing.T) {
+	tr := &sdpv1alpha1.TaskRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "uidpr-a", UID: "taskrun-uid-123"},
+		Status:     sdpv1alpha1.TaskRunStatus{Phase: sdpv1alpha1.TaskRunSucceeded},
+	}
+	summaries := summarizeTasks(
+		[]sdpv1alpha1.PipelineTaskSpec{mkTask("a", "s", "Parallel"), mkTask("b", "s", "Parallel")},
+		map[string]*sdpv1alpha1.TaskRun{"a": tr},
+		map[string]*sdpv1alpha1.Rollout{},
+	)
+	if len(summaries) != 2 {
+		t.Fatalf("summaries len = %d, want 2", len(summaries))
+	}
+	if summaries[0].UID != "taskrun-uid-123" {
+		t.Errorf("summary UID = %q, want taskrun-uid-123", summaries[0].UID)
+	}
+	if summaries[1].UID != "" {
+		t.Errorf("pending task summary UID = %q, want empty (no CR yet)", summaries[1].UID)
+	}
+}

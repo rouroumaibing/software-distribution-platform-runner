@@ -284,6 +284,11 @@ type PipelineRunSpec struct {
 type TaskRunStatusSummary struct {
 	Name           string       `json:"name"`
 	TaskRunRef     string       `json:"taskRunRef,omitempty"`
+	// UID is the TaskRun CR's Kubernetes UID (metadata.uid). Delete+recreate
+	// on rerun yields a fresh UID, giving the hub a generation identity that
+	// distinguishes an old-generation tail frame from the current execution.
+	// Optional: old runners omit it and the hub falls back to legacy behavior.
+	UID            string       `json:"uid,omitempty"`
 	Phase          TaskRunPhase `json:"phase"`
 	RetryCount     int32        `json:"retryCount,omitempty"`
 	StartTime      *metav1.Time `json:"startTime,omitempty"`
