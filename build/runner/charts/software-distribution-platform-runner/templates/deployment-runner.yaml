@@ -90,10 +90,6 @@ spec:
               value: {{ .Values.jobImages.exec | default .Values.image.imageAddr }}
             - name: SDP_HUB_BASE_URL
               value: {{ .Values.hub.apiBaseUrl }}
-            - name: SDP_HUB_API_TOKEN
-              # deprecated（#29-R1）：下游 JobBuilder.HubAPIToken 已删，此 env 无消费方，
-              # 保留至 runner-auth 完全体（R2/D）随 chart 窗口摘除。
-              value: {{ .Values.hub.apiToken | quote }}
             {{- if .Values.hub.caSecretName }}
             - name: SDP_HUB_CA_FILE
               value: /etc/hub-certs/ca.crt
