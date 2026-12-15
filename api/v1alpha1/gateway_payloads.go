@@ -109,9 +109,9 @@ type RerunTaskPayload struct {
 	// RunToken is a freshly minted per-run token for this rerun generation
 	// (D6). The hub mints it at rerun acceptance; the runner writes it back
 	// to pr.Spec.HubRunToken so rebuilt TaskRuns inherit the new identity
-	// instead of the first generation's dead/expiring token. Optional: an
-	// old hub or a mint failure leaves it empty, and the runner keeps the
-	// existing token (legacy fallback).
+	// instead of the first generation's dead/expiring token. No old-token
+	// fallback: the hub fails a rerun whose token cannot be minted, and the
+	// runner stamps whatever it is given (an empty token clears the spec).
 	RunToken string `json:"runToken,omitempty"`
 }
 

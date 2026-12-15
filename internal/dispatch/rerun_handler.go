@@ -75,12 +75,10 @@ func (h *RerunHandler) Handle(payload json.RawMessage) error {
 	// D6: stamp the freshly minted per-run token onto the PipelineRun spec so
 	// the DAG reconciler's rebuild (buildTaskRun reads pr.Spec.HubRunToken)
 	// gives the new TaskRun generation a live identity instead of the first
-	// generation's dead/expiring token. Written to the Spec field only — never
-	// an annotation or log — and only when the hub actually supplied one
-	// (old hub / mint failure leaves it empty → legacy fallback inherits old).
-	if p.RunToken != "" {
-		pr.Spec.HubRunToken = p.RunToken
-	}
+	// generation's dead/expiring token. The token is mandatory — a rerun frame
+	// without one is rejected above (no legacy fallback to the old token) — and
+	// is written to the Spec field only, never an annotation or log.
+	pr.Spec.HubRunToken = p.RunToken
 	if err := h.Client.Patch(context.Background(), &pr, client.MergeFrom(basePR)); err != nil {
 		return err
 	}

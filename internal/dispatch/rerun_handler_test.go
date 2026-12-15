@@ -231,9 +231,12 @@ func TestRerunHandlerStampsFreshRunTokenOnSpec(t *testing.T) {
 	}
 }
 
-// D6 fallback: an empty token (old hub / mint failure) must leave the
-// existing spec token untouched so the legacy path still works.
-func TestRerunHandlerKeepsOldTokenWhenPayloadEmpty(t *testing.T) {
+// No legacy fallback: an empty payload token must NOT be allowed to silently
+// reuse the old (dead/expiring) spec token. The hub is now responsible for
+// failing a rerun whose token cannot be minted; the runner simply stamps
+// whatever it is given, so an empty token clears the spec rather than
+// inheriting the previous generation's identity.
+func TestRerunHandlerDoesNotInheritOldTokenWhenPayloadEmpty(t *testing.T) {
 	ctx := context.Background()
 	pr := &sdpv1alpha1.PipelineRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "tok2", Namespace: "ns"},
@@ -259,7 +262,7 @@ func TestRerunHandlerKeepsOldTokenWhenPayloadEmpty(t *testing.T) {
 	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "tok2"}, &got); err != nil {
 		t.Fatalf("get pr: %v", err)
 	}
-	if got.Spec.HubRunToken != "sdp_run_OLD" {
-		t.Errorf("Spec.HubRunToken = %q, want sdp_run_OLD (empty token must not clear spec)", got.Spec.HubRunToken)
+	if got.Spec.HubRunToken != "" {
+		t.Errorf("Spec.HubRunToken = %q, want empty (no old-token inheritance)", got.Spec.HubRunToken)
 	}
 }
