@@ -391,7 +391,7 @@ func (b *JobBuilder) mainContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 		args = tr.Spec.ScriptArgs
 	}
 
-	env := append([]corev1.EnvVar{
+	env := []corev1.EnvVar{
 		{Name: "SDP_PIPELINE_RUN", Value: tr.Spec.PipelineRunRef},
 		{Name: "SDP_TASK_NAME", Value: tr.Spec.TaskName},
 		{Name: "SDP_ARTIFACT_DIR", Value: workspaceMountPath},
@@ -400,7 +400,7 @@ func (b *JobBuilder) mainContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 		// `curl -T <file> "$SDP_HUB_BASE_URL/api/v1/runs/$SDP_RUN_ID/artifacts/<name>"`，
 		// 归属（run→pipeline→component）由 hub 从 run 行解析，脚本不带租户上下文。
 		{Name: "SDP_RUN_ID", Value: tr.Spec.HubRunID},
-	})
+	}
 	// runner-auth.md §3：per-run 机器 token（制品签发端点的机器身份），
 	// 任务脚本上传走 upload-url 时以它作 bearer。空（hub 未装配）不注入。
 	if tr.Spec.HubRunToken != "" {
