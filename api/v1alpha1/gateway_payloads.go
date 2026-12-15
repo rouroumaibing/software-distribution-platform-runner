@@ -41,6 +41,12 @@ type ApplyPipelineRunPayload struct {
 	// PipelineRun/TaskRun CRs into the job env (SDP_RUN_ID) so task scripts
 	// can stream artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
 	RunID string `json:"runID,omitempty"`
+	// RunToken is the per-run short-lived bearer token (SDP_RUN_TOKEN,
+	// runner-auth.md §3): minted hub-side at dispatch, delivered over this
+	// already-authenticated frame, injected into Job pods as an env var.
+	// The hub's artifact signing endpoints authorize it against the run's
+	// declared key set; a terminal run kills it regardless of exp.
+	RunToken string `json:"runToken,omitempty"`
 	// PublishVersion is the hub-side pipeline/publish version this run was
 	// triggered from. It's an optional, immutable marker captured by the
 	// ApplyHandler as a snapshot annotation so the exact stage/task

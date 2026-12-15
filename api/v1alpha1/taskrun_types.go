@@ -86,6 +86,11 @@ type TaskRunSpec struct {
 	// HubRunID mirrors the owning PipelineRun's hub-side run ID; the Job
 	// builder injects it as SDP_RUN_ID for the run-scoped artifact upload.
 	HubRunID string `json:"hubRunID,omitempty"`
+
+	// HubRunToken mirrors the owning PipelineRun's per-run short-lived
+	// bearer token (runner-auth.md §3); the Job builder injects it as
+	// SDP_RUN_TOKEN for the artifact signing endpoints.
+	HubRunToken string `json:"hubRunToken,omitempty"`
 }
 
 // TaskRunStatus defines the observed state of a TaskRun.

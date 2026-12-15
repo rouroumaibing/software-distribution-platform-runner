@@ -49,6 +49,60 @@ func TestMainContainerInjectsRunIDAndToken(t *testing.T) {
 	}
 }
 
+// runner-auth.md §3：per-run 机器 token（SDP_RUN_TOKEN）必须注入 main 与
+// consume 两个容器；hub 未装配（空 HubRunToken）时不注入空值。
+func TestRunTokenInjectedIntoJobContainers(t *testing.T) {
+	b := NewJobBuilder()
+	tr := &sdpv1alpha1.TaskRun{
+		Spec: sdpv1alpha1.TaskRunSpec{
+			PipelineRunRef: "pr-1",
+			TaskName:       "build",
+			Type:           sdpv1alpha1.TaskTypeBuild,
+			Image:          "builder:1",
+			HubRunID:       "run-id",
+			HubRunToken:    "sdp_run_eyJhbGciOiJIUzI1NiJ9.f.sig",
+			Consumes:       []string{"artifacts/ab/app.tar.gz"},
+		},
+	}
+	job := b.Build(tr)
+	mainEnv := envOf(job.Spec.Template.Spec.Containers[0])
+	if got := mainEnv["SDP_RUN_TOKEN"]; got != tr.Spec.HubRunToken {
+		t.Fatalf("main SDP_RUN_TOKEN = %q, want the per-run token", got)
+	}
+	inits := job.Spec.Template.Spec.InitContainers
+	if len(inits) == 0 || inits[0].Name != "fetch-artifacts" {
+		t.Fatalf("fetch-artifacts init container missing: %+v", inits)
+	}
+	initEnv := envOf(inits[0])
+	if got := initEnv["SDP_RUN_TOKEN"]; got != tr.Spec.HubRunToken {
+		t.Fatalf("consume SDP_RUN_TOKEN = %q, want the per-run token", got)
+	}
+	if got := initEnv["SDP_RUN_ID"]; got != tr.Spec.HubRunID {
+		t.Fatalf("consume SDP_RUN_ID = %q, want %q", got, tr.Spec.HubRunID)
+	}
+	// 脚本优先级：SDP_RUN_TOKEN 先于 SDP_HUB_TOKEN；请求体带 runId。
+	script := inits[0].Command[2]
+	runTokIdx := strings.Index(script, "SDP_RUN_TOKEN")
+	hubTokIdx := strings.Index(script, "SDP_HUB_TOKEN")
+	if runTokIdx < 0 || hubTokIdx < 0 || runTokIdx > hubTokIdx {
+		t.Fatalf("consume script must prefer SDP_RUN_TOKEN over SDP_HUB_TOKEN:\n%s", script)
+	}
+	if !strings.Contains(script, `runId`) {
+		t.Fatalf("consume script must send runId in the signing request body:\n%s", script)
+	}
+
+	// hub 未装配 token：main 与 consume 都不得出现空 SDP_RUN_TOKEN。
+	bare := NewJobBuilder()
+	bareEnv := envOf(bare.Build(&sdpv1alpha1.TaskRun{Spec: sdpv1alpha1.TaskRunSpec{
+		PipelineRunRef: "pr-1", TaskName: "build", Type: sdpv1alpha1.TaskTypeBuild,
+		Image: "builder:1", HubRunID: "run-id",
+		Consumes: []string{"artifacts/ab/app.tar.gz"},
+	}}).Spec.Template.Spec.Containers[0])
+	if _, ok := bareEnv["SDP_RUN_TOKEN"]; ok {
+		t.Fatalf("empty SDP_RUN_TOKEN must not be injected")
+	}
+}
+
 // auth 关闭（无 token）时不得注入空 SDP_HUB_TOKEN：脚本侧 [ -n ] 分支
 // 依赖"缺失 = 未配置"的语义，空串会把 curl 引到 401。
 func TestMainContainerOmitsEmptyToken(t *testing.T) {

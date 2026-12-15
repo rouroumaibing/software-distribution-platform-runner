@@ -168,7 +168,7 @@ func (b *JobBuilder) Build(tr *sdpv1alpha1.TaskRun) *batchv1.Job {
 		initContainers = append(initContainers, b.checkoutContainer(tr.Spec.Repo))
 	}
 	if len(tr.Spec.Consumes) > 0 {
-		initContainers = append(initContainers, b.consumeContainer(tr.Spec.Consumes, tr.Spec.Params))
+		initContainers = append(initContainers, b.consumeContainer(tr))
 	}
 
 	// A Release task with a canary sub-spec is owned by the Rollout
@@ -293,22 +293,34 @@ func (b *JobBuilder) checkoutContainer(repo *sdpv1alpha1.RepoSource) corev1.Cont
 
 // consumeFetchScript downloads every key in $ARTIFACT_KEYS (comma-separated)
 // into $SDP_ARTIFACT_DIR via the hub's signed storage-URL endpoint (G-6).
-// Consumed with a curl-capable image (default curlimages/curl).
+// runner-auth.md §4：runId（SDP_RUN_ID）随请求体声明身份，SDP_RUN_TOKEN
+// （per-run 机器 token）优先于共享 SDP_HUB_TOKEN。Consumed with a
+// curl-capable image (default curlimages/curl).
 const consumeFetchScript = `set -e
 mkdir -p "$SDP_ARTIFACT_DIR"
 OLDIFS="$IFS"; IFS=','
 for key in $ARTIFACT_KEYS; do
   IFS="$OLDIFS"
   [ -n "$key" ] || continue
-  if [ -n "$SDP_HUB_TOKEN" ]; then
+  TOKEN=""
+  if [ -n "$SDP_RUN_TOKEN" ]; then
+    TOKEN="$SDP_RUN_TOKEN"
+  elif [ -n "$SDP_HUB_TOKEN" ]; then
+    TOKEN="$SDP_HUB_TOKEN"
+  fi
+  BODY="{\"key\":\"$key\"}"
+  if [ -n "$SDP_RUN_ID" ]; then
+    BODY="{\"key\":\"$key\",\"runId\":\"$SDP_RUN_ID\"}"
+  fi
+  if [ -n "$TOKEN" ]; then
     RESP=$(curl -sf -X POST "$SDP_HUB_BASE_URL/api/v1/artifacts/storage-url" \
       -H "Content-Type: application/json" \
-      -H "Authorization: Bearer $SDP_HUB_TOKEN" \
-      -d "{\"key\":\"$key\"}")
+      -H "Authorization: Bearer $TOKEN" \
+      -d "$BODY")
   else
     RESP=$(curl -sf -X POST "$SDP_HUB_BASE_URL/api/v1/artifacts/storage-url" \
       -H "Content-Type: application/json" \
-      -d "{\"key\":\"$key\"}")
+      -d "$BODY")
   fi
   [ -n "$RESP" ] || { echo "storage-url request failed for $key" >&2; exit 1; }
   URL=$(printf '%s' "$RESP" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
@@ -322,20 +334,25 @@ done
 // consumeContainer downloads every artifact key in Consumes from the object
 // store into the workspace, so the main container can read them as plain
 // local files (G-6: was an echo placeholder).
-func (b *JobBuilder) consumeContainer(consumes []string, params []sdpv1alpha1.Param) corev1.Container {
+func (b *JobBuilder) consumeContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 	env := []corev1.EnvVar{
-		{Name: "ARTIFACT_KEYS", Value: joinComma(consumes)},
+		{Name: "ARTIFACT_KEYS", Value: joinComma(tr.Spec.Consumes)},
 		{Name: "SDP_ARTIFACT_DIR", Value: workspaceMountPath},
 		{Name: "SDP_HUB_BASE_URL", Value: b.HubBaseURL},
+		// runner-auth.md §4：runId 进签发请求体、per-run token 进 bearer。
+		{Name: "SDP_RUN_ID", Value: tr.Spec.HubRunID},
+	}
+	if tr.Spec.HubRunToken != "" {
+		env = append(env, corev1.EnvVar{Name: "SDP_RUN_TOKEN", Value: tr.Spec.HubRunToken})
 	}
 	if b.HubAPIToken != "" {
 		env = append(env, corev1.EnvVar{Name: "SDP_HUB_TOKEN", Value: b.HubAPIToken})
 	}
 	// Params can feed the download script too (e.g. ${KEY} already resolved
 	// hub-side; plain $VERSION still works here).
-	env = append(env, paramsToEnv(params)...)
-	// The fetch script uses $SDP_HUB_TOKEN directly; no AUTH_HEADER env is
-	// consumed, so only the token is injected when one is configured.
+	env = append(env, paramsToEnv(tr.Spec.Params)...)
+	// The fetch script prefers $SDP_RUN_TOKEN, falling back to $SDP_HUB_TOKEN;
+	// only the tokens available are injected.
 	return corev1.Container{
 		Name:    "fetch-artifacts",
 		Image:   b.ArtifactImage,
@@ -383,7 +400,13 @@ func (b *JobBuilder) mainContainer(tr *sdpv1alpha1.TaskRun) corev1.Container {
 		// `curl -T <file> "$SDP_HUB_BASE_URL/api/v1/runs/$SDP_RUN_ID/artifacts/<name>"`，
 		// 归属（run→pipeline→component）由 hub 从 run 行解析，脚本不带租户上下文。
 		{Name: "SDP_RUN_ID", Value: tr.Spec.HubRunID},
-	}, tr.Spec.Env...)
+	})
+	// runner-auth.md §3：per-run 机器 token（制品签发端点的机器身份），
+	// 任务脚本上传走 upload-url 时以它作 bearer。空（hub 未装配）不注入。
+	if tr.Spec.HubRunToken != "" {
+		env = append(env, corev1.EnvVar{Name: "SDP_RUN_TOKEN", Value: tr.Spec.HubRunToken})
+	}
+	env = append(env, tr.Spec.Env...)
 	// 鉴权开启时 hub API 需要 bearer；与 consume 容器同一 token 注入点，
 	// auth 关闭时为空、脚本侧 [ -n ] 分支自然跳过。
 	if b.HubAPIToken != "" {

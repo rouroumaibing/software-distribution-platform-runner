@@ -73,6 +73,11 @@ func (h *ApplyHandler) Handle(payload json.RawMessage) error {
 	if p.RunID != "" {
 		pr.Spec.HubRunID = p.RunID
 	}
+	// runner-auth.md §3：per-run 短时效 token 同路透传（SDP_RUN_TOKEN），
+	// 随本帧（已鉴权 WS 通道）下发，绝不落日志或注解。
+	if p.RunToken != "" {
+		pr.Spec.HubRunToken = p.RunToken
+	}
 	if p.PublishVersion != "" {
 		pr.Annotations["sdp.io/publish-version"] = p.PublishVersion
 	}

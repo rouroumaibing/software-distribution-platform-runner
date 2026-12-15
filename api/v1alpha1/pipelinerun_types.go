@@ -269,6 +269,12 @@ type PipelineRunSpec struct {
 	// threads it into the job env (SDP_RUN_ID) so task scripts can stream
 	// artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
 	HubRunID string `json:"hubRunID,omitempty"`
+
+	// HubRunToken is the per-run short-lived bearer token (SDP_RUN_TOKEN,
+	// runner-auth.md §3) from ApplyPipelineRunPayload.RunToken. Threaded to
+	// TaskRuns → Job env by the TaskRun controller; the hub's artifact
+	// signing endpoints authorize it against the run's declared key set.
+	HubRunToken string `json:"hubRunToken,omitempty"`
 }
 
 // TaskRunStatusSummary is an embedded, lightweight view of a TaskRun's

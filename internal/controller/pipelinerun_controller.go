@@ -469,6 +469,9 @@ func buildTaskRun(pr *sdpv1alpha1.PipelineRun, task sdpv1alpha1.PipelineTaskSpec
 			Privileged: task.Privileged,
 			// hub 侧 run 行 ID → Job env SDP_RUN_ID（run 作用域制品上传）。
 			HubRunID: pr.Spec.HubRunID,
+			// runner-auth.md §3：per-run token 同路透传 → Job env
+			// SDP_RUN_TOKEN（制品签发端点的机器身份）。
+			HubRunToken: pr.Spec.HubRunToken,
 		},
 	}
 }
