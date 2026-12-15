@@ -282,8 +282,8 @@ type PipelineRunSpec struct {
 // state is visible from a single `kubectl get pipelinerun -o yaml` without
 // needing to list TaskRuns separately.
 type TaskRunStatusSummary struct {
-	Name           string       `json:"name"`
-	TaskRunRef     string       `json:"taskRunRef,omitempty"`
+	Name       string `json:"name"`
+	TaskRunRef string `json:"taskRunRef,omitempty"`
 	// UID is the TaskRun CR's Kubernetes UID (metadata.uid). Delete+recreate
 	// on rerun yields a fresh UID, giving the hub a generation identity that
 	// distinguishes an old-generation tail frame from the current execution.
