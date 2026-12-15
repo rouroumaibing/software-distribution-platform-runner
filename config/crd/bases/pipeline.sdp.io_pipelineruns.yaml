@@ -58,6 +58,20 @@ spec:
             properties:
               environmentID:
                 type: string
+              hubRunID:
+                description: |-
+                  HubRunID is the hub-side pipeline_runs row ID (UUID), set by the
+                  dispatcher from ApplyPipelineRunPayload.RunID. The TaskRun controller
+                  threads it into the job env (SDP_RUN_ID) so task scripts can stream
+                  artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
+                type: string
+              hubRunToken:
+                description: |-
+                  HubRunToken is the per-run short-lived bearer token (SDP_RUN_TOKEN,
+                  runner-auth.md §3) from ApplyPipelineRunPayload.RunToken. Threaded to
+                  TaskRuns → Job env by the TaskRun controller; the hub's artifact
+                  signing endpoints authorize it against the run's declared key set.
+                type: string
               params:
                 items:
                   description: |-
@@ -80,20 +94,6 @@ spec:
                   it; Tasks below is always the full, already-resolved DAG.
                 type: string
               projectID:
-                type: string
-              hubRunID:
-                description: |-
-                  HubRunID is the hub-side pipeline_runs row ID (UUID), set by the
-                  dispatcher from ApplyPipelineRunPayload.RunID. The TaskRun controller
-                  threads it into the job env (SDP_RUN_ID) so task scripts can stream
-                  artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
-                type: string
-              hubRunToken:
-                description: |-
-                  HubRunToken is the per-run short-lived bearer token (SDP_RUN_TOKEN,
-                  runner-auth.md §3) from ApplyPipelineRunPayload.RunToken. Threaded to
-                  TaskRuns → Job env by the TaskRun controller; the hub's artifact
-                  signing endpoints authorize it against the run's declared key set.
                 type: string
               repo:
                 description: |-
@@ -846,6 +846,13 @@ spec:
                       format: date-time
                       type: string
                     taskRunRef:
+                      type: string
+                    uid:
+                      description: |-
+                        UID is the TaskRun CR's Kubernetes UID (metadata.uid). Delete+recreate
+                        on rerun yields a fresh UID, giving the hub a generation identity that
+                        distinguishes an old-generation tail frame from the current execution.
+                        Optional: old runners omit it and the hub falls back to legacy behavior.
                       type: string
                   required:
                   - name

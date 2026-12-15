@@ -253,8 +253,6 @@ spec:
                   - name
                   type: object
                 type: array
-              image:
-                type: string
               hubRunID:
                 description: |-
                   HubRunID mirrors the owning PipelineRun's hub-side run ID; the Job
@@ -265,6 +263,8 @@ spec:
                   HubRunToken mirrors the owning PipelineRun's per-run short-lived
                   bearer token (runner-auth.md §3); the Job builder injects it as
                   SDP_RUN_TOKEN for the artifact signing endpoints.
+                type: string
+              image:
                 type: string
               namespace:
                 type: string
