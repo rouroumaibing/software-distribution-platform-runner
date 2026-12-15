@@ -88,6 +88,13 @@ spec:
                   threads it into the job env (SDP_RUN_ID) so task scripts can stream
                   artifacts to PUT /api/v1/runs/{runId}/artifacts/{name}.
                 type: string
+              hubRunToken:
+                description: |-
+                  HubRunToken is the per-run short-lived bearer token (SDP_RUN_TOKEN,
+                  runner-auth.md §3) from ApplyPipelineRunPayload.RunToken. Threaded to
+                  TaskRuns → Job env by the TaskRun controller; the hub's artifact
+                  signing endpoints authorize it against the run's declared key set.
+                type: string
               repo:
                 description: |-
                   Repo is the default checkout source for every script-based task in
