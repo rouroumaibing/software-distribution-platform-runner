@@ -6,6 +6,8 @@ package connector
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -47,20 +49,14 @@ type OnConnectFunc func()
 type Client struct {
 	hubURL     string
 	targetName string
-	authToken  string // Legacy shared gateway token (dev / pre-migration deployments).
-	// Per-target bootstrap (STEELMAN-ADR2-LEFTOVERS §7): the one-time enroll
-	// token from the join bundle is traded for a per-target credential on the
-	// first dial; the credential persists at credentialFile and wins over the
-	// enroll token and the legacy token thereafter.
+	// Per-target bootstrap (RUNNER-ENROLL-ONLY-2026-12-16): the one-time
+	// enroll token from the join bundle is traded for a per-target credential
+	// on the first dial; the credential persists at credentialFile and wins
+	// over the enroll token thereafter. The legacy shared gateway token and
+	// the ADR-0001 vendor/region auto-enroll headers were removed together
+	// with the hub's shared-token mode.
 	enrollToken    string
 	credentialFile string
-
-	// Enrollment attributes (ADR-0001 bootstrap-on-first-connect): when both
-	// are non-empty they ride every dial as X-Target-Vendor/X-Target-Region,
-	// letting the Hub auto-create a not-yet-registered target. Empty means
-	// "plain connect" — an unknown target then fails loudly with 404.
-	vendor string
-	region string
 
 	// handlersMu guards handlers: manager start retries re-register handlers
 	// while readLoop dispatch and HTTP claim routing read the map on other
@@ -78,22 +74,13 @@ type Client struct {
 	outbox chan runnerapi.Message
 }
 
-func New(hubURL, targetName, authToken string) *Client {
+func New(hubURL, targetName string) *Client {
 	return &Client{
 		hubURL:     hubURL,
 		targetName: targetName,
-		authToken:  authToken,
 		handlers:   make(map[runnerapi.MessageType]Handler),
 		outbox:     make(chan runnerapi.Message, 256),
 	}
-}
-
-// WithEnrollInfo sets the target registry attributes carried on every dial
-// (hub auto-enrolls an unknown target that presents them alongside a valid
-// gateway token). Returns the receiver for chaining at the call site.
-func (c *Client) WithEnrollInfo(vendor, region string) *Client {
-	c.vendor, c.region = vendor, region
-	return c
 }
 
 // WithEnrollBootstrap wires one-time enroll-token bootstrap
@@ -110,7 +97,7 @@ func (c *Client) WithEnrollBootstrap(enrollToken, credentialFile string) *Client
 }
 
 // currentToken picks the bearer for this dial: persisted per-target
-// credential > one-time enroll token > legacy shared token.
+// credential > one-time enroll token.
 func (c *Client) currentToken() string {
 	if c.credentialFile != "" {
 		if b, err := os.ReadFile(c.credentialFile); err == nil {
@@ -119,10 +106,7 @@ func (c *Client) currentToken() string {
 			}
 		}
 	}
-	if c.enrollToken != "" {
-		return c.enrollToken
-	}
-	return c.authToken
+	return c.enrollToken
 }
 
 // persistCredential stores the hub-issued per-target credential for all
@@ -204,6 +188,46 @@ func (c *Client) NotifyJobsHandler() Handler {
 	}
 }
 
+// CredentialRotateHandler returns the handler for the hub's per-target
+// credential rotation frame (RUNNER-ENROLL-ONLY-2026-12-16 §1): persist the
+// new credential (atomic write at credentialFile, 0600) and ack with the
+// credential's fingerprint so the hub can clear its grace column. A payload
+// whose fingerprint does not match its own credential is dropped — the two
+// fields must be self-consistent before anything touches disk. A persist
+// failure is loud but not fatal: the hub keeps the superseded credential in
+// its grace column, so the next dial still authenticates and the rotation
+// repeats.
+func (c *Client) CredentialRotateHandler() Handler {
+	return func(payload json.RawMessage) error {
+		var p runnerapi.CredentialRotatePayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			log.Printf("connector: credential rotate payload decode failed: %v", err)
+			return nil // malformed frame: ack nothing, keep the old credential
+		}
+		if p.Credential == "" {
+			log.Printf("connector: credential rotate frame without credential — ignored")
+			return nil
+		}
+		if fp := credentialFingerprint(p.Credential); fp != p.Fingerprint {
+			log.Printf("connector: credential rotate fingerprint mismatch (%q vs %q) — frame ignored", p.Fingerprint, fp)
+			return nil
+		}
+		c.persistCredential(p.Credential)
+		if err := c.Send(runnerapi.MessageCredentialAck, runnerapi.CredentialAckPayload{Fingerprint: p.Fingerprint}); err != nil {
+			log.Printf("connector: credential ack send failed: %v", err)
+		}
+		return nil
+	}
+}
+
+// credentialFingerprint mirrors the hub's CredentialFingerprint: the sha256
+// hex prefix (16 chars) over the plaintext credential. The algorithm is part
+// of the wire contract; changing it on one side only breaks every rotation.
+func credentialFingerprint(cred string) string {
+	sum := sha256.Sum256([]byte(cred))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 // OnConnect registers a callback fired on every successful (re)connection.
 // The hub already runs DrainTarget on connect; this is the Runner-side
 // counterpart that re-asserts local state upstream.
@@ -262,14 +286,10 @@ func (c *Client) Run(ctx context.Context) {
 func (c *Client) connectAndServe(ctx context.Context) error {
 	// Bearer resolved per dial: after the first enroll-token handshake the
 	// persisted per-target credential wins; before it, the enroll token
-	// itself; legacy deployments keep the shared token.
+	// itself.
 	header := map[string][]string{
 		"Authorization": {"Bearer " + c.currentToken()},
 		"X-Target-Name": {c.targetName},
-	}
-	if c.vendor != "" && c.region != "" {
-		header["X-Target-Vendor"] = []string{c.vendor}
-		header["X-Target-Region"] = []string{c.region}
 	}
 	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, c.hubURL, header)
 	if err != nil {

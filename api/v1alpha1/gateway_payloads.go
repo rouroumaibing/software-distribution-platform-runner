@@ -235,3 +235,25 @@ type AgentOpLogPayload struct {
 	Stream string `json:"stream,omitempty"` // stdout | stderr
 	Chunk  string `json:"chunk"`
 }
+
+// CredentialRotatePayload is the Hub -> Runner envelope carried by
+// MessageCredentialRotate. Credential is the plaintext replacement for the
+// runner's per-target gateway credential — same trust model as
+// ApplyPipelineRunPayload.RunToken: the frame rides a TLS-authenticated WS
+// session, and the hub has already swapped the value into the targets row
+// (previous value parked in credential_prev as the grace column).
+type CredentialRotatePayload struct {
+	Credential string `json:"credential"`
+	// Fingerprint is the sha256 hex prefix (16 chars) of Credential. The
+	// Runner echoes it back in CredentialAckPayload; the hub clears the
+	// grace column only when the echo matches the value it sent last.
+	Fingerprint string `json:"fingerprint"`
+}
+
+// CredentialAckPayload is the Runner -> Hub envelope carried by
+// MessageCredentialAck: confirmation that the newest rotated credential was
+// persisted to the runner's credential file. Fingerprint must match the
+// hub's last-sent rotation for that target; a mismatched ack is ignored.
+type CredentialAckPayload struct {
+	Fingerprint string `json:"fingerprint"`
+}

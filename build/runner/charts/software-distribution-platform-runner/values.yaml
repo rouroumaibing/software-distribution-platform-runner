@@ -49,15 +49,14 @@ hub:
 # 仅 name+authToken（vendor/region 置空）= 旧行为：未注册直接 404，重试待人工注册。
 target:
   name: local-dev
-  authToken: sdp-dev-token-2026
-  # Secret 引用变体（生产）：name 非空时经 valueFrom.secretKeyRef 注入 TARGET_AUTH_TOKEN，
-  # 明文 value 不进 PodSpec；与 hub chart gateway.tokenRef 指向同一 Secret 同一 key
-  # （gateway 配置须与 runner chart 成对修改，见 hub values gateway 段）。
-  authTokenRef:
+  # 一次性 enroll token（RUNNER-ENROLL-ONLY-2026-12-16）：console 注册 target 后
+  # 经 join-bundle 签发（24h 单次），runner 首拨消费换发 per-target 凭据落盘。
+  enrollToken: ""
+  # Secret 引用变体（生产）：enrollTokenRef.name 非空时经 valueFrom.secretKeyRef
+  # 注入 SDP_ENROLL_TOKEN，明文 value 不进 PodSpec。ref 与明文同时给出时 ref 优先。
+  enrollTokenRef:
     name: ""
-    key: gateway-token
-  vendor: kind
-  region: local
+    key: enroll-token
 
 # G-7：Job 镜像统一为 runner 自身镜像（ubuntu 基座 + 内置 shell/kubectl/helm/git/
 # curl，见 images/Dockerfile）——以下留空时模板 default 取 image.imageAddr（单一

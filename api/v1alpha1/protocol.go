@@ -34,11 +34,24 @@ const (
 	// to the Runner that owns the target's cluster access. The Runner executes
 	// it out-of-band and reports progress via agent_op_status / agent_op_log.
 	MessageAgentOp MessageType = "agent_op"
+	// MessageCredentialRotate is the hub's per-target gateway credential
+	// rotation frame: the hub mints a fresh credential, swaps it into the
+	// targets row (previous value held back in credential_prev as a grace
+	// window) and pushes it over this already-authenticated frame. The Runner
+	// persists it and answers with MessageCredentialAck; the hub clears the
+	// grace column only on a matching fingerprint. Losing the frame is
+	// recoverable — the next reconnect authenticates against the grace
+	// column and the rotation repeats (RUNNER-ENROLL-ONLY-2026-12-16 §1).
+	MessageCredentialRotate MessageType = "credential_rotate"
 
 	// Runner -> Hub
 	MessageStatusUpdate MessageType = "status_update"
 	MessageLogChunk     MessageType = "log_chunk"
 	MessageHeartbeat    MessageType = "heartbeat"
+	// MessageCredentialAck confirms the Runner persisted the newest rotated
+	// credential; Fingerprint echoes the hash prefix of the applied value so
+	// a stale/late ack can never clear the wrong grace column entry.
+	MessageCredentialAck MessageType = "credential_ack"
 	// MessageAgentOpStatus reports a lifecycle transition of a dispatched
 	// agent op (queued→running→succeeded|failed); the hub validates the
 	// transition and updates its agent_ops ledger row.

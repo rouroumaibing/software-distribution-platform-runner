@@ -72,16 +72,14 @@ func main() {
 
 	targetName := mustEnv("TARGET_NAME")
 
-	// 三态鉴权发送侧（STEELMAN-ADR2-LEFTOVERS §7）：持久化 per-target 凭据 >
-	// 一次性 enroll token（join-bundle 签发，首拨换取凭据落盘）> legacy 共享
-	// token（TARGET_AUTH_TOKEN，dev/存量部署）。三者皆无 => fail-fast，避免
-	// 空 bearer 进重连死循环。
+	// 两态凭据（RUNNER-ENROLL-ONLY-2026-12-16）：一次性 enroll token（join-bundle
+	// 签发，首拨换取凭据落盘）> 持久化 per-target 凭据文件。两者皆无 => fail-fast，
+	// 避免空 bearer 进重连死循环。per-target 凭据是唯一机器身份。
 	credFile := envOr("SDP_RUNNER_CREDENTIAL_FILE", "/etc/sdp-runner/credential")
 	enrollToken := os.Getenv("SDP_ENROLL_TOKEN")
-	legacyToken := os.Getenv("TARGET_AUTH_TOKEN")
-	if legacyToken == "" && enrollToken == "" {
+	if enrollToken == "" {
 		if _, err := os.Stat(credFile); err != nil {
-			log.Fatalf("runner: no credentials available: set SDP_ENROLL_TOKEN (join bundle), TARGET_AUTH_TOKEN (legacy), or provide a readable %s", credFile)
+			log.Fatalf("runner: no credentials available: set SDP_ENROLL_TOKEN (join bundle) or provide a readable %s", credFile)
 		}
 	}
 
@@ -92,19 +90,11 @@ func main() {
 	conn := connector.New(
 		mustEnv("HUB_GATEWAY_URL"),
 		targetName,
-		legacyToken,
 	)
 	// One-time enroll-token bootstrap: the hub trades the token for a
 	// per-target credential returned on the 101 response, persisted at
 	// credFile and preferred on every later dial.
 	conn.WithEnrollBootstrap(enrollToken, credFile)
-	// ADR-0001 bootstrap-on-first-connect: when the deployment carries the
-	// target registry attributes, every dial offers them so the Hub can
-	// auto-enroll a not-yet-registered target on first connect. Both must be
-	// set to take effect; omitting them keeps the strict 404-on-unknown path.
-	if vendor, region := os.Getenv("TARGET_VENDOR"), os.Getenv("TARGET_REGION"); vendor != "" && region != "" {
-		conn.WithEnrollInfo(vendor, region)
-	}
 	// Identity frame (RUNNER-REFLUX-SPEC §5): self-report version/platform on
 	// every (re)connect so the hub persists targets.agent_version. Version is
 	// ldflags-injectable (-X main.runnerVersion=...); default "dev" keeps
@@ -262,6 +252,11 @@ func main() {
 	// WS "work is waiting" 通知帧：收到即触发一轮即时 claim，通知→执行延迟
 	// 从轮询周期量级降到毫秒级；帧丢失无害（轮询兜底）。
 	conn.OnMessage(sdpv1alpha1.MessageNotifyJobs, conn.NotifyJobsHandler())
+
+	// WS 凭据轮换帧（RUNNER-ENROLL-ONLY-2026-12-16 §1）：落盘新凭据 + 回
+	// ack。帧丢失/落盘失败无害——hub 侧宽限列（credential_prev）保住旧凭据，
+	// 下次重连照常鉴权并补推。
+	conn.OnMessage(sdpv1alpha1.MessageCredentialRotate, conn.CredentialRotateHandler())
 
 	log.Printf("runner for target %q starting", targetName)
 

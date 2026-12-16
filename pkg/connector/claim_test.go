@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,7 +35,9 @@ func TestClaimOnceAppliesPayloadToRegisteredHandler(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	// 首拨形态：凭据文件尚未落盘，claim bearer = enroll token。
+	c := New(srv.URL+"/gateway/ws", "t-1").
+		WithEnrollBootstrap("test-token", filepath.Join(t.TempDir(), "credential"))
 	var applied int32
 	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(p json.RawMessage) error {
 		atomic.AddInt32(&applied, 1)
@@ -57,7 +60,7 @@ func TestClaimOnceSkipsHubWhenHandlerMissing(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	c := New(srv.URL+"/gateway/ws", "t-1")
 	n, err := c.ClaimOnce(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 0, n)
@@ -81,7 +84,7 @@ func TestClaimOnceRoutesByKind(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	c := New(srv.URL+"/gateway/ws", "t-1")
 	var applied, approved, cancelled, rolled, rerun int32
 	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(json.RawMessage) error {
 		atomic.AddInt32(&applied, 1)
@@ -127,7 +130,7 @@ func TestClaimOnceRoutesAgentOp(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	c := New(srv.URL+"/gateway/ws", "t-1")
 	var applied, executed int32
 	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(json.RawMessage) error {
 		atomic.AddInt32(&applied, 1)
@@ -160,7 +163,7 @@ func TestClaimOnceSkipsUnknownKind(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	c := New(srv.URL+"/gateway/ws", "t-1")
 	var applied int32
 	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(json.RawMessage) error {
 		atomic.AddInt32(&applied, 1)
@@ -179,7 +182,7 @@ func TestClaimOnceToleratesUnauthorized(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL+"/gateway/ws", "t-1", "test-token")
+	c := New(srv.URL+"/gateway/ws", "t-1")
 	c.OnMessage(runnerapi.MessageApplyPipelineRun, func(p json.RawMessage) error { return nil })
 	n, err := c.ClaimOnce(context.Background())
 	require.NoError(t, err, "401 = 凭据未换发（enroll 前），静默等下一轮")
@@ -187,7 +190,7 @@ func TestClaimOnceToleratesUnauthorized(t *testing.T) {
 }
 
 func TestRunClaimPollerDisabledOnZeroInterval(t *testing.T) {
-	c := New("http://unused", "t-1", "test-token")
+	c := New("http://unused", "t-1")
 	done := make(chan struct{})
 	go func() {
 		c.RunClaimPoller(context.Background(), 0)

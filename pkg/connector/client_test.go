@@ -14,7 +14,7 @@ import (
 // ErrOutboxFull so terminal-state senders can retry instead of losing the
 // frame silently. See features/connector-backpressure.md.
 func TestSend_ErrorsWhenOutboxFull(t *testing.T) {
-	c := New("ws://127.0.0.1:1/nope", "target-a", "token")
+	c := New("ws://127.0.0.1:1/nope", "target-a")
 	c.outbox = make(chan runnerapi.Message, 2)
 
 	fill := map[string]string{"t": "x"}
@@ -51,7 +51,7 @@ func TestSend_ErrorsWhenOutboxFull(t *testing.T) {
 // Marshal failures must still surface as errors and must not consume outbox
 // capacity.
 func TestSend_MarshalError(t *testing.T) {
-	c := New("ws://127.0.0.1:1/nope", "target-a", "token")
+	c := New("ws://127.0.0.1:1/nope", "target-a")
 	c.outbox = make(chan runnerapi.Message, 1)
 
 	if err := c.Send(runnerapi.MessageHeartbeat, make(chan int)); err == nil {

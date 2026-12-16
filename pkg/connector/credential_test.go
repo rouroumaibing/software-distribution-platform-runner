@@ -10,20 +10,21 @@ func TestCurrentTokenPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	credFile := filepath.Join(dir, "credential")
 
-	// 无凭据文件、无 enroll token → legacy 共享 token。
-	c := New("wss://hub/gateway/ws", "tg-a", "legacy-token")
-	if got := c.currentToken(); got != "legacy-token" {
-		t.Fatalf("legacy fallback = %q, want legacy-token", got)
+	// 凭据文件不存在、无 enroll token → 空 bearer（fail-fast 语义由
+	// cmd/runner/main.go 的启动检查承担，connector 层如实返回空串）。
+	c := New("wss://hub/gateway/ws", "tg-a")
+	if got := c.currentToken(); got != "" {
+		t.Fatalf("no credentials = %q, want empty", got)
 	}
 
-	// enroll token > legacy（凭据文件尚不存在时首拨用 enroll token）。
-	c = New("wss://hub/gateway/ws", "tg-a", "legacy-token").
+	// enroll token（凭据文件尚不存在时首拨用 enroll token）。
+	c = New("wss://hub/gateway/ws", "tg-a").
 		WithEnrollBootstrap("enroll-token", credFile)
 	if got := c.currentToken(); got != "enroll-token" {
 		t.Fatalf("enroll bootstrap = %q, want enroll-token", got)
 	}
 
-	// 凭据文件 > enroll token > legacy（首拨成功后的稳态）。
+	// 凭据文件 > enroll token（首拨成功后的稳态）。
 	if err := os.WriteFile(credFile, []byte("per-target-cred\n"), 0o600); err != nil {
 		t.Fatalf("seed credential file: %v", err)
 	}
@@ -36,7 +37,7 @@ func TestPersistCredentialCreatesDirAndFile(t *testing.T) {
 	dir := t.TempDir()
 	credFile := filepath.Join(dir, "nested", "credential")
 
-	c := New("wss://hub/gateway/ws", "tg-a", "legacy-token").
+	c := New("wss://hub/gateway/ws", "tg-a").
 		WithEnrollBootstrap("enroll-token", credFile)
 	c.persistCredential("per-target-cred")
 
@@ -58,10 +59,10 @@ func TestPersistCredentialCreatesDirAndFile(t *testing.T) {
 
 func TestPersistCredentialNoopWithoutFile(t *testing.T) {
 	// 未配置 credentialFile（未接 WithEnrollBootstrap）：吞掉凭据不落盘，
-	// legacy 路径继续用共享 token。
-	c := New("wss://hub/gateway/ws", "tg-a", "legacy-token")
+	// 首拨继续用 enroll token。
+	c := New("wss://hub/gateway/ws", "tg-a")
 	c.persistCredential("per-target-cred") // must not panic / write anywhere
-	if got := c.currentToken(); got != "legacy-token" {
-		t.Fatalf("after noop persist = %q, want legacy-token", got)
+	if got := c.currentToken(); got != "" {
+		t.Fatalf("after noop persist = %q, want empty (no enroll token configured)", got)
 	}
 }
