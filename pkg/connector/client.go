@@ -6,6 +6,7 @@ package connector
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -49,14 +50,17 @@ type OnConnectFunc func()
 type Client struct {
 	hubURL     string
 	targetName string
-	// Per-target bootstrap (RUNNER-ENROLL-ONLY-2026-12-16): the one-time
-	// enroll token from the join bundle is traded for a per-target credential
-	// on the first dial; the credential persists at credentialFile and wins
-	// over the enroll token thereafter. The legacy shared gateway token and
-	// the ADR-0001 vendor/region auto-enroll headers were removed together
-	// with the hub's shared-token mode.
+	// Per-instance bootstrap (RUNNER-IDENTITY-1N-2026-12-16): the group-level
+	// enroll token from the join bundle plus this replica's cluster-id are
+	// traded for a per-instance credential on the first dial; the credential
+	// persists at credentialFile and wins over the enroll token thereafter.
+	// Each replica owns its cluster-id (GitLab system_id analogue, derived at
+	// startup and persisted at clusterIDFile) and its own credential file —
+	// replicas never share identity state.
 	enrollToken    string
 	credentialFile string
+	clusterIDFile  string
+	clusterID      string
 
 	// handlersMu guards handlers: manager start retries re-register handlers
 	// while readLoop dispatch and HTTP claim routing read the map on other
@@ -83,21 +87,67 @@ func New(hubURL, targetName string) *Client {
 	}
 }
 
-// WithEnrollBootstrap wires one-time enroll-token bootstrap
-// (STEELMAN-ADR2-LEFTOVERS §7 runner state): on the first dial the enroll
-// token (from the join bundle) rides as the bearer; the hub consumes it and
-// returns the per-target credential on the 101 response header
-// (X-SDP-Runner-Credential), which the connector persists at credentialFile
-// (0600) and prefers for every later dial. Empty enrollToken or empty
-// credentialFile disables the bootstrap path (legacy shared-token mode).
+// WithEnrollBootstrap wires group-token bootstrap (RUNNER-IDENTITY-1N-2026-12-16
+// §3 runner state): on the first dial the enroll token (from the join bundle)
+// rides as the bearer together with this replica's cluster-id header; the hub
+// upserts the instance row and returns the per-instance credential on the 101
+// response header (X-SDP-Runner-Credential), which the connector persists at
+// credentialFile (0600) and prefers for every later dial. Empty enrollToken
+// or empty credentialFile disables the bootstrap path.
 func (c *Client) WithEnrollBootstrap(enrollToken, credentialFile string) *Client {
 	c.enrollToken = enrollToken
 	c.credentialFile = credentialFile
+	if c.clusterIDFile == "" && credentialFile != "" {
+		// Default: keep the instance identity next to the credential — one
+		// state directory per replica.
+		c.clusterIDFile = filepath.Join(filepath.Dir(credentialFile), "cluster_id")
+	}
 	return c
 }
 
-// currentToken picks the bearer for this dial: persisted per-target
-// credential > one-time enroll token.
+// WithClusterIDFile overrides the cluster-id persistence path. The cluster-id
+// is the replica's instance identity (GitLab system_id analogue): derived once
+// at startup, persisted, and reused across restarts so the hub keeps one
+// runner_instances row per replica. Empty path keeps the identity in memory
+// only (each process run is then a fresh instance).
+func (c *Client) WithClusterIDFile(path string) *Client {
+	c.clusterIDFile = path
+	return c
+}
+
+// ensureClusterID resolves this replica's cluster-id: persisted file first,
+// else mint one (128-bit random hex) and persist it. Best effort — a persist
+// failure is loud but not fatal: the in-memory value still works this run,
+// the next run just enrolls as a new instance.
+func (c *Client) ensureClusterID() {
+	if c.clusterID != "" {
+		return
+	}
+	if c.clusterIDFile != "" {
+		if b, err := os.ReadFile(c.clusterIDFile); err == nil {
+			if id := strings.TrimSpace(string(b)); id != "" {
+				c.clusterID = id
+				return
+			}
+		}
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		log.Printf("connector: WARNING cannot mint cluster-id: %v (dials may 401 until a token is present)", err)
+		return
+	}
+	c.clusterID = hex.EncodeToString(buf)
+	if c.clusterIDFile != "" {
+		if err := writeFileAtomic(c.clusterIDFile, c.clusterID+"\n", 0o600); err != nil {
+			log.Printf("connector: WARNING cannot persist cluster-id at %s: %v (identity stays in memory this run)", c.clusterIDFile, err)
+			return
+		}
+	}
+	log.Printf("connector: runner instance cluster-id %s (stored at %s)", c.clusterID, c.clusterIDFile)
+}
+
+// currentToken picks the bearer for this dial: persisted per-instance
+// credential > group enroll token.
 func (c *Client) currentToken() string {
 	if c.credentialFile != "" {
 		if b, err := os.ReadFile(c.credentialFile); err == nil {
@@ -109,57 +159,52 @@ func (c *Client) currentToken() string {
 	return c.enrollToken
 }
 
-// persistCredential stores the hub-issued per-target credential for all
-// future dials. Best effort, but a failure is loud: the enroll token is
-// single-use and already burned, so without the file the next dial would 401.
-//
-// The write is atomic by rename: multiple runner replicas may share this file
-// over NFS and read it on every dial/claim. os.WriteFile would open-truncate
-// the live file, leaving a window where a concurrent reader sees an empty
-// credential and falls back to the already-burned enroll token (401). Writing
-// to a same-directory temp file and renaming keeps the live path either absent
-// or a complete credential, never a partial one.
+// writeFileAtomic stores content at path via same-directory temp file +
+// rename: the live path is either absent or complete, never a partial or
+// truncated write (every reader — dial and claim paths — re-reads the file
+// on every use).
+func writeFileAtomic(path, content string, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".sdp-identity-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// persistCredential stores the hub-issued per-instance credential for all
+// future dials. Best effort, but a failure is loud: the group enroll token
+// may expire or be revoked, so without the file the next dial would 401 and
+// only the operator's re-issue recovers.
 func (c *Client) persistCredential(cred string) {
 	if c.credentialFile == "" || cred == "" {
 		return
 	}
-	dir := filepath.Dir(c.credentialFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Printf("connector: WARNING cannot create %s: %v (enroll token already burned)", dir, err)
+	if err := writeFileAtomic(c.credentialFile, cred+"\n", 0o600); err != nil {
+		log.Printf("connector: WARNING cannot store per-instance credential at %s: %v (next dial may 401 until the operator re-issues)", c.credentialFile, err)
 		return
 	}
-	tmp, err := os.CreateTemp(dir, ".credential-*")
-	if err != nil {
-		log.Printf("connector: WARNING cannot create temp credential in %s: %v (enroll token already burned)", dir, err)
-		return
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op after a successful rename
-
-	if _, err := tmp.WriteString(cred + "\n"); err != nil {
-		tmp.Close()
-		log.Printf("connector: WARNING cannot write temp credential %s: %v (enroll token already burned)", tmpName, err)
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		log.Printf("connector: WARNING cannot sync temp credential %s: %v (enroll token already burned)", tmpName, err)
-		return
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		log.Printf("connector: WARNING cannot chmod temp credential %s: %v (enroll token already burned)", tmpName, err)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		log.Printf("connector: WARNING cannot close temp credential %s: %v (enroll token already burned)", tmpName, err)
-		return
-	}
-	if err := os.Rename(tmpName, c.credentialFile); err != nil {
-		log.Printf("connector: WARNING cannot replace per-target credential at %s: %v (enroll token already burned)", c.credentialFile, err)
-		return
-	}
-	log.Printf("connector: per-target credential stored at %s", c.credentialFile)
+	log.Printf("connector: per-instance credential stored at %s", c.credentialFile)
 }
 
 // WithAgentInfo sets the identity frame (RUNNER-REFLUX-SPEC §5) emitted once
@@ -319,19 +364,24 @@ func (c *Client) Run(ctx context.Context) {
 }
 
 func (c *Client) connectAndServe(ctx context.Context) error {
-	// Bearer resolved per dial: after the first enroll-token handshake the
-	// persisted per-target credential wins; before it, the enroll token
-	// itself.
+	// Identity resolved per dial: after the first group-token handshake the
+	// persisted per-instance credential wins; before it, the enroll token
+	// itself. X-Cluster-Id rides every dial so the hub can correlate the
+	// instance row on the enroll path (RUNNER-IDENTITY-1N-2026-12-16 §5).
+	c.ensureClusterID()
 	header := map[string][]string{
 		"Authorization": {"Bearer " + c.currentToken()},
 		"X-Target-Name": {c.targetName},
+	}
+	if c.clusterID != "" {
+		header["X-Cluster-Id"] = []string{c.clusterID}
 	}
 	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, c.hubURL, header)
 	if err != nil {
 		return err
 	}
-	// Enroll-token handshake: the hub consumed the one-time token and hands
-	// back the per-target credential on the 101 response; store it so every
+	// Group-token handshake: the hub enrolled this cluster-id and hands back
+	// the per-instance credential on the 101 response; store it so every
 	// later dial (reconnects here, cold starts elsewhere) uses it.
 	if resp != nil {
 		c.persistCredential(resp.Header.Get("X-SDP-Runner-Credential"))
