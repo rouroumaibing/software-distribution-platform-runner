@@ -57,6 +57,31 @@ func TestPersistCredentialCreatesDirAndFile(t *testing.T) {
 	}
 }
 
+func TestPersistCredentialAtomicOverwriteLeavesNoTemp(t *testing.T) {
+	dir := t.TempDir()
+	credFile := filepath.Join(dir, "credential")
+
+	c := New("wss://hub/gateway/ws", "tg-a").
+		WithEnrollBootstrap("enroll-token", credFile)
+	c.persistCredential("cred-old")
+	c.persistCredential("cred-new")
+
+	if got := c.currentToken(); got != "cred-new" {
+		t.Fatalf("after overwrite = %q, want cred-new", got)
+	}
+	// rename 原子写完成后临时文件必须已被清理（defer os.Remove 对已 rename
+	// 的路径是 no-op），目录里只应留下目标凭据文件。
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, e := range entries {
+		if e.Name() != "credential" {
+			t.Fatalf("unexpected leftover file %q (temp not cleaned)", e.Name())
+		}
+	}
+}
+
 func TestPersistCredentialNoopWithoutFile(t *testing.T) {
 	// 未配置 credentialFile（未接 WithEnrollBootstrap）：吞掉凭据不落盘，
 	// 首拨继续用 enroll token。

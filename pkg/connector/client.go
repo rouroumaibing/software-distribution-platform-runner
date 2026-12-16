@@ -112,16 +112,51 @@ func (c *Client) currentToken() string {
 // persistCredential stores the hub-issued per-target credential for all
 // future dials. Best effort, but a failure is loud: the enroll token is
 // single-use and already burned, so without the file the next dial would 401.
+//
+// The write is atomic by rename: multiple runner replicas may share this file
+// over NFS and read it on every dial/claim. os.WriteFile would open-truncate
+// the live file, leaving a window where a concurrent reader sees an empty
+// credential and falls back to the already-burned enroll token (401). Writing
+// to a same-directory temp file and renaming keeps the live path either absent
+// or a complete credential, never a partial one.
 func (c *Client) persistCredential(cred string) {
 	if c.credentialFile == "" || cred == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(c.credentialFile), 0o700); err != nil {
-		log.Printf("connector: WARNING cannot create %s: %v (enroll token already burned)", filepath.Dir(c.credentialFile), err)
+	dir := filepath.Dir(c.credentialFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Printf("connector: WARNING cannot create %s: %v (enroll token already burned)", dir, err)
 		return
 	}
-	if err := os.WriteFile(c.credentialFile, []byte(cred+"\n"), 0o600); err != nil {
-		log.Printf("connector: WARNING cannot store per-target credential at %s: %v (enroll token already burned)", c.credentialFile, err)
+	tmp, err := os.CreateTemp(dir, ".credential-*")
+	if err != nil {
+		log.Printf("connector: WARNING cannot create temp credential in %s: %v (enroll token already burned)", dir, err)
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+
+	if _, err := tmp.WriteString(cred + "\n"); err != nil {
+		tmp.Close()
+		log.Printf("connector: WARNING cannot write temp credential %s: %v (enroll token already burned)", tmpName, err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		log.Printf("connector: WARNING cannot sync temp credential %s: %v (enroll token already burned)", tmpName, err)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		log.Printf("connector: WARNING cannot chmod temp credential %s: %v (enroll token already burned)", tmpName, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		log.Printf("connector: WARNING cannot close temp credential %s: %v (enroll token already burned)", tmpName, err)
+		return
+	}
+	if err := os.Rename(tmpName, c.credentialFile); err != nil {
+		log.Printf("connector: WARNING cannot replace per-target credential at %s: %v (enroll token already burned)", c.credentialFile, err)
 		return
 	}
 	log.Printf("connector: per-target credential stored at %s", c.credentialFile)

@@ -58,6 +58,26 @@ target:
     name: ""
     key: enroll-token
 
+# 多副本共享凭据（RUNNER-MULTIREPLICA-NFS-2026-12-16）：replicaCount>1 时每副本
+# 都拨号并读同一 per-target 凭据文件，凭据轮换帧写到共享盘后所有副本下一次
+# 拨号/claim 自动读到新值。source=nfs 时渲染静态 PV/PVC 挂到凭据目录，
+# 与 hub artifact 的 source=nfs 同型（预置静态卷，不依赖 storageClass）。
+# 关闭（默认）时凭据落 Pod 本地可写层——单副本够用。
+credential:
+  file: /etc/sdp-runner/credential   # 与 cmd/runner/main.go 默认值一致
+  nfs:
+    enabled: false
+    server: ""                       # NFS server 地址（enabled 时必填）
+    path: ""                         # 导出路径（NFSv4 pseudo path，如 /）
+    pvName: ""                       # 空 = <component>-credential-nfs
+    storage: 1Gi
+    mountOptions:
+      - vers=4.1
+      - tcp
+      - hard
+      - timeo=600
+      - retrans=2
+
 # G-7：Job 镜像统一为 runner 自身镜像（ubuntu 基座 + 内置 shell/kubectl/helm/git/
 # curl，见 images/Dockerfile）——以下留空时模板 default 取 image.imageAddr（单一
 # 真源，随不可变 tag 走，目标集群零拉取）；特殊环境仍可显式覆盖为任意镜像。
