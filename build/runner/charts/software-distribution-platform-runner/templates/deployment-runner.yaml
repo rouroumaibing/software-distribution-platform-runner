@@ -69,13 +69,6 @@ spec:
               {{- else }}
               value: {{ .Values.target.enrollToken | quote }}
               {{- end }}
-            # 多副本共享凭据文件路径（RUNNER-MULTIREPLICA-NFS-2026-12-16）：
-            # credential.nfs.enabled 时指向 NFS 挂载目录内的凭据文件；关闭时不
-            # 注入，runner 用 cmd/main.go 默认 /etc/sdp-runner/credential（本地层）。
-            {{- if .Values.credential.nfs.enabled }}
-            - name: SDP_RUNNER_CREDENTIAL_FILE
-              value: {{ .Values.credential.file | quote }}
-            {{- end }}
             # G-7：Job 镜像统一为 runner 自身镜像（工具内置，见 images/Dockerfile），
             # values 留空即取 image.imageAddr（单一真源随不可变 tag）；可显式覆盖。
             - name: SDP_JOB_IMAGE_GIT
@@ -135,7 +128,7 @@ spec:
               value: {{ .Values.taskDefaults.memLimit | quote }}
           image: {{ .Values.image.imageAddr }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if or .Values.hub.caSecretName .Values.logFileDir .Values.credential.nfs.enabled }}
+          {{- if or .Values.hub.caSecretName .Values.logFileDir }}
           volumeMounts:
             {{- if .Values.hub.caSecretName }}
             - name: hub-certs
@@ -146,11 +139,6 @@ spec:
             - name: sdp-logs
               mountPath: {{ .Values.logFileDir }}
             {{- end }}
-            {{- if .Values.credential.nfs.enabled }}
-            # 凭据文件挂到其父目录：filenames 落在 NFS 根，rename 原子替换同目录生效。
-            - name: sdp-credential
-              mountPath: {{ .Values.credential.file | dir | quote }}
-            {{- end }}
           {{- end }}
           resources:
             requests:
@@ -159,7 +147,7 @@ spec:
             limits:
               cpu: {{ .Values.resources.resources_cpu_limits }}
               memory: {{ .Values.resources.resources_mem_limits }}
-      {{- if or .Values.hub.caSecretName .Values.logFileDir .Values.credential.nfs.enabled }}
+      {{- if or .Values.hub.caSecretName .Values.logFileDir }}
       volumes:
         {{- if .Values.hub.caSecretName }}
         # runner 把该 CA 内容同步为 job 所在 ns 的 ConfigMap（taskrun 控制器），
@@ -174,11 +162,6 @@ spec:
         {{- if .Values.logFileDir }}
         - name: sdp-logs
           emptyDir: {}
-        {{- end }}
-        {{- if .Values.credential.nfs.enabled }}
-        - name: sdp-credential
-          persistentVolumeClaim:
-            claimName: {{ .Values.basic.component }}-credential
         {{- end }}
       {{- end }}
       terminationGracePeriodSeconds: 30
