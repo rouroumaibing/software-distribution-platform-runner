@@ -69,6 +69,23 @@ func TestCallback_LogFrameShape(t *testing.T) {
 	require.Equal(t, "build", frame.Log.TaskName)
 }
 
+func TestCallback_SegmentFrameShape(t *testing.T) {
+	var got [][]byte
+	srv := newTestServer(t, nil, &got)
+	defer srv.Close()
+
+	cb, _ := NewCallbackClient(srv.URL, "run-1", "tok-1", nil)
+	require.NoError(t, cb.SendSegment(SegmentDoneFrame{DispatchJobID: "job-1", Paused: true, Reason: "paused at approval gate"}))
+	require.Len(t, got, 1)
+
+	var frame callbackFrame
+	require.NoError(t, json.Unmarshal(got[0], &frame))
+	require.Equal(t, "segment", frame.Kind)
+	require.NotNil(t, frame.Segment)
+	require.Equal(t, "job-1", frame.Segment.DispatchJobID)
+	require.True(t, frame.Segment.Paused)
+}
+
 func TestCallback_RetriesOn5xx(t *testing.T) {
 	var got [][]byte
 	var failures atomic.Int64

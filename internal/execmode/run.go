@@ -28,6 +28,7 @@ func Run() int {
 	base := os.Getenv("SDP_CALLBACK_BASE")
 	token := os.Getenv("SDP_RUN_TOKEN")
 	runID := os.Getenv("SDP_RUN_ID")
+	dispatchJobID := os.Getenv("SDP_DISPATCH_JOB_ID")
 	kind := os.Getenv("SDP_ENV_TYPE")
 	if base == "" || token == "" || runID == "" {
 		log.Printf("execmode: missing SDP_CALLBACK_BASE / SDP_RUN_TOKEN / SDP_RUN_ID — cannot report or authenticate")
@@ -54,17 +55,22 @@ func Run() int {
 		runID, kind, m.Payload.Name, len(m.Payload.Spec.Tasks))
 
 	var execErr error
+	var paused bool
 	switch kind {
 	case envKindKubernetes:
-		execErr = runKubernetes(ctx, m, cb)
+		paused, execErr = runKubernetes(ctx, m, cb)
 	case envKindVM:
-		execErr = newVMExec(m, cb).run(ctx)
+		paused, execErr = newVMExec(m, cb).run(ctx)
 	default:
 		execErr = fmt.Errorf("execmode: unknown SDP_ENV_TYPE %q (want %s|%s)", kind, envKindKubernetes, envKindVM)
 	}
 
 	phase := sdpv1alpha1.PipelineRunSucceeded
 	msg := fmt.Sprintf("exec container finished in %s", time.Since(started).Round(time.Second))
+	if paused {
+		phase = sdpv1alpha1.PipelineRunRunning
+		msg = "segment paused at approval gate"
+	}
 	if execErr != nil {
 		phase = sdpv1alpha1.PipelineRunFailed
 		msg = execErr.Error()
@@ -89,6 +95,17 @@ func Run() int {
 			// reschedules rather than guessing.
 			return 1
 		}
+	}
+	// Segment-done is the hub's cue to retire this dispatch row and re-enter
+	// the orchestrator. It is distinct from run terminal: a paused segment
+	// reports Running above and exits 0 with no downstream work started.
+	if dispatchJobID != "" {
+		if err := cb.SendSegment(SegmentDoneFrame{DispatchJobID: dispatchJobID, Paused: paused, Reason: msg}); err != nil {
+			log.Printf("execmode: segment-done report failed: %v", err)
+			return 1
+		}
+	} else {
+		log.Printf("execmode: SDP_DISPATCH_JOB_ID missing — hub orchestrator will not advance this segment")
 	}
 	if execErr != nil {
 		return 1

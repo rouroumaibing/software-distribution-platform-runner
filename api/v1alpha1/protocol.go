@@ -47,7 +47,9 @@ const (
 	// Runner -> Hub
 	MessageStatusUpdate MessageType = "status_update"
 	MessageLogChunk     MessageType = "log_chunk"
-	MessageHeartbeat    MessageType = "heartbeat"
+	// MessageSegmentDone marks the end of one hub-enqueued execution segment.
+	MessageSegmentDone MessageType = "segment_done"
+	MessageHeartbeat   MessageType = "heartbeat"
 	// MessageCredentialAck confirms the Runner persisted the newest rotated
 	// credential; Fingerprint echoes the hash prefix of the applied value so
 	// a stale/late ack can never clear the wrong grace column entry.

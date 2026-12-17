@@ -25,10 +25,20 @@ import (
 // internal/executor/callback.go): one frame per POST, kind discriminates the
 // payload. Both payload shapes reuse the runnerproto wire types so exec mode
 // speaks the same dialect as the gateway WS track.
+// SegmentDoneFrame is the runner-side mirror of the hub's executor segment
+// frame. It lets the hub retire exactly one dispatch row and re-enter its
+// orchestrator without treating a paused segment as a terminal run.
+type SegmentDoneFrame struct {
+	DispatchJobID string `json:"dispatchJobId"`
+	Paused        bool   `json:"paused,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+}
+
 type callbackFrame struct {
-	Kind   string                           `json:"kind"` // "status" | "log"
-	Status *sdpv1alpha1.StatusUpdatePayload `json:"status,omitempty"`
-	Log    *sdpv1alpha1.LogChunkPayload     `json:"log,omitempty"`
+	Kind    string                           `json:"kind"` // "status" | "log" | "segment"
+	Status  *sdpv1alpha1.StatusUpdatePayload `json:"status,omitempty"`
+	Log     *sdpv1alpha1.LogChunkPayload     `json:"log,omitempty"`
+	Segment *SegmentDoneFrame                `json:"segment,omitempty"`
 }
 
 // CallbackClient reports run progress to the hub over HTTPS. It implements
@@ -89,6 +99,12 @@ func (c *CallbackClient) Send(t sdpv1alpha1.MessageType, payload any) error {
 			return fmt.Errorf("execmode: unexpected log payload type %T", payload)
 		}
 		frame.Kind, frame.Log = "log", ch
+	case sdpv1alpha1.MessageSegmentDone:
+		seg, ok := payload.(*SegmentDoneFrame)
+		if !ok {
+			return fmt.Errorf("execmode: unexpected segment payload type %T", payload)
+		}
+		frame.Kind, frame.Segment = "segment", seg
 	default:
 		log.Printf("execmode: dropping frame type %q (not carried by the callback transport)", t)
 		return nil
@@ -100,6 +116,11 @@ func (c *CallbackClient) Send(t sdpv1alpha1.MessageType, payload any) error {
 // unchanged (controller.connLogSender wraps Send anyway; kept for direct use).
 func (c *CallbackClient) SendLogChunk(p sdpv1alpha1.LogChunkPayload) error {
 	return c.Send(sdpv1alpha1.MessageLogChunk, &p)
+}
+
+// SendSegment reports the end of one hub-enqueued segment.
+func (c *CallbackClient) SendSegment(p SegmentDoneFrame) error {
+	return c.Send(sdpv1alpha1.MessageSegmentDone, &p)
 }
 
 func (c *CallbackClient) postFrame(frame callbackFrame) error {

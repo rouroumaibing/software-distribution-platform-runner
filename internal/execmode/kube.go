@@ -1,243 +1,254 @@
 package execmode
 
-// kubernetes exec path (RUNNER-INHUB §3.4 step 3, kubernetes 分支): the
-// container connects to the TARGET cluster with the mounted kubeconfig,
-// installs the platform CRDs idempotently (the runner agent no longer lives
-// there, so nothing else guarantees them), creates the PipelineRun CR and
-// runs the shared controller stack against the target — reporting flows back
-// through the HTTPS callback client. The Job exits when the run reaches a
-// terminal phase.
+// Kubernetes exec path (PLANS #41 / HUB-CONTROL-PLANE §3.6): the single-use
+// base-cluster Job connects to the TARGET cluster with the mounted kubeconfig
+// and submits one short-lived task Job per task. No CRD/CR/controller is
+// installed or watched in the target cluster — the hub table is the only
+// state machine and every task Job disappears when it finishes.
 
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"fmt"
 	"log"
-	"os"
+	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 
 	sdpv1alpha1 "github.com/rouroumaibing/software-distribution-platform-runner/api/v1alpha1"
-	"github.com/rouroumaibing/software-distribution-platform-runner/internal/controller"
-	"github.com/rouroumaibing/software-distribution-platform-runner/internal/dispatch"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/executor"
 )
 
 //go:embed crds/*.yaml
 var crdFS embed.FS
 
-// crdGVR is the apiextensions group-version-resource for CRD installation.
-var crdGVR = schema.GroupVersionResource{
-	Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions",
-}
+const (
+	pollInterval = 2 * time.Second
+	segmentNS    = "sdp-run"
+)
 
-// pollInterval is the terminal-phase watch cadence. A real watch would be
-// tighter but the manager's own reconciles already push status frames; the
-// poll only decides when the Job exits, so latency here is exit latency.
-const pollInterval = 2 * time.Second
-
-func runKubernetes(ctx context.Context, m *connMaterial, cb *CallbackClient) error {
+// runKubernetes executes the segment directly against the target API server.
+// paused=true means the segment reached an approval gate and must not report a
+// terminal run phase — the hub will enqueue the resume segment after a human
+// decision.
+func runKubernetes(ctx context.Context, m *connMaterial, cb *CallbackClient) (bool, error) {
 	p := m.Payload
 	if len(m.Kubeconfig) == 0 {
-		return fmt.Errorf("execmode: kubernetes target but no kubeconfig material mounted")
+		return false, fmt.Errorf("execmode: kubernetes target but no kubeconfig material mounted")
 	}
-
 	cfg, err := clientcmd.RESTConfigFromKubeConfig(m.Kubeconfig)
 	if err != nil {
-		return fmt.Errorf("execmode: parse kubeconfig: %w", err)
+		return false, fmt.Errorf("execmode: parse kubeconfig: %w", err)
 	}
-
-	if err := ensureCRDs(ctx, cfg); err != nil {
-		return fmt.Errorf("execmode: ensure CRDs on target: %w", err)
-	}
-
-	scheme := execScheme()
-	direct, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		return fmt.Errorf("execmode: target client: %w", err)
-	}
-
-	// Create the root CR through the same handler the WS track uses — the
-	// PipelineRun controller schedules TaskRuns from here on.
-	if p.Name == "" {
-		return fmt.Errorf("execmode: payload name missing")
-	}
-	apply := &dispatch.ApplyHandler{Client: direct, TargetName: envTargetID()}
-	if err := apply.Handle(mustMarshalApply(&p)); err != nil {
-		return fmt.Errorf("execmode: create PipelineRun CR: %w", err)
-	}
-	log.Printf("execmode: PipelineRun %s/%s ensured on target", p.Namespace, p.Name)
-
 	clientset, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("execmode: target clientset: %w", err)
+		return false, fmt.Errorf("execmode: target clientset: %w", err)
 	}
 
-	mgrCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme})
-	if err != nil {
-		return fmt.Errorf("execmode: manager: %w", err)
-	}
-	if err := (&controller.PipelineRunReconciler{Client: mgr.GetClient(), Conn: cb, TargetName: envTargetID()}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("execmode: pipeline reconciler: %w", err)
-	}
-	jobBuilder := &executor.JobBuilder{
-		GitImage:      envOr("SDP_JOB_IMAGE_GIT", executor.DefaultGitImage),
-		ArtifactImage: envOr("SDP_JOB_IMAGE_ARTIFACT", executor.DefaultArtifactImage),
-		HelmImage:     envOr("SDP_JOB_IMAGE_HELM", executor.DefaultHelmImage),
-		KubectlImage:  envOr("SDP_JOB_IMAGE_KUBECTL", executor.DefaultKubectlImage),
-	}
-	if err := (&controller.TaskRunReconciler{
-		Client: mgr.GetClient(), JobBuilder: jobBuilder, Conn: cb,
-		Clientset: clientset, TargetName: envTargetID(),
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("execmode: taskrun reconciler: %w", err)
-	}
-	if err := (&controller.RolloutReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("execmode: rollout reconciler: %w", err)
-	}
-	go func() {
-		if err := mgr.Start(mgrCtx); err != nil && mgrCtx.Err() == nil {
-			log.Printf("execmode: manager stopped with error: %v", err)
-		}
-	}()
-
-	// Watch for the terminal phase, then let the Job exit (0 = succeeded).
-	// Reconcilers stream every intermediate frame; this poll is the exit
-	// trigger plus a safety re-assertion of the final state.
-	var deadline time.Time
-	if p.Spec.TimeoutSeconds > 0 {
-		deadline = time.Now().Add(time.Duration(p.Spec.TimeoutSeconds) * time.Second)
-	}
 	ns := p.Namespace
 	if ns == "" {
-		ns = "sdp-run"
+		ns = segmentNS
 	}
-	pr := &sdpv1alpha1.PipelineRun{}
+	builder := &executor.JobBuilder{
+		GitImage:             envOr("SDP_JOB_IMAGE_GIT", executor.DefaultGitImage),
+		ArtifactImage:        envOr("SDP_JOB_IMAGE_ARTIFACT", executor.DefaultArtifactImage),
+		HelmImage:            envOr("SDP_JOB_IMAGE_HELM", executor.DefaultHelmImage),
+		KubectlImage:         envOr("SDP_JOB_IMAGE_KUBECTL", executor.DefaultKubectlImage),
+		HubBaseURL:           envOr("SDP_HUB_BASE_URL", "https://hub.sdp-workflow.svc:8080"),
+		HubCABundle:          string(m.CAPEM),
+		HardenTaskContainers: envOr("SDP_TASK_HARDEN", "true") != "false",
+	}
+	if builder.HubCABundle != "" {
+		if err := ensureHubCAConfigMap(ctx, clientset, ns, builder.HubCABundle); err != nil {
+			return false, fmt.Errorf("execmode: hub CA configmap: %w", err)
+		}
+	}
+
+	summary := newTaskSummary(p.Spec.Tasks, p.ResumeFrom...)
+	paused := false
+	for {
+		batch, gatePaused, nerr := nextReady(p.Spec.Tasks, summary)
+		if nerr != nil {
+			for _, t := range p.Spec.Tasks {
+				summary.failIfPending(t.Name, "upstream dependency failed")
+			}
+			break
+		}
+		if len(batch) == 0 {
+			paused = gatePaused
+			break
+		}
+		// The target API is the concurrency boundary. Keep one Job per task
+		// observable and cancellable rather than fanning out inside the base Job.
+		for _, task := range batch {
+			runTargetTask(ctx, clientset, builder, p, ns, task, summary, cb)
+		}
+	}
+
+	phase := sdpv1alpha1.PipelineRunSucceeded
+	msg := "segment complete"
+	if summary.failedAny() {
+		phase = sdpv1alpha1.PipelineRunFailed
+		msg = "segment failed"
+	} else if paused {
+		phase = sdpv1alpha1.PipelineRunRunning
+		msg = "paused at approval gate"
+	}
+	return paused, cb.Send(sdpv1alpha1.MessageStatusUpdate, summary.statusFrame(p, phase, msg))
+}
+
+// runTargetTask creates one target-cluster Job from the shared JobBuilder,
+// waits for its verdict, deletes it, and refluxes the task phase. A non-zero
+// Job outcome is a task failure; hub orchestrator owns retries via ResumeFrom.
+func runTargetTask(ctx context.Context, clientset kubernetes.Interface, builder *executor.JobBuilder, p sdpv1alpha1.ApplyPipelineRunPayload, ns string, task sdpv1alpha1.PipelineTaskSpec, summary *runSummary, cb *CallbackClient) {
+	job := builder.Build(syntheticTaskRun(p, ns, task))
+	defer func() {
+		_ = clientset.BatchV1().Jobs(ns).Delete(ctx, job.Name, metav1.DeleteOptions{})
+	}()
+	// A rerun segment reuses the deterministic name; clear the old Job first
+	// so a completed predecessor cannot be mistaken for this attempt.
+	_ = clientset.BatchV1().Jobs(ns).Delete(ctx, job.Name, metav1.DeleteOptions{})
+	if _, err := clientset.BatchV1().Jobs(ns).Create(ctx, job, metav1.CreateOptions{}); err != nil {
+		summary.failIfPending(task.Name, fmt.Sprintf("create task job: %v", err))
+		reportTaskFrame(p, summary, cb, task.Name)
+		return
+	}
+
+	deadlineCtx := ctx
+	cancel := func() {}
+	if task.TimeoutSeconds > 0 {
+		deadlineCtx, cancel = context.WithTimeout(ctx, time.Duration(task.TimeoutSeconds)*time.Second)
+	}
+	defer cancel()
+
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-deadlineCtx.Done():
+			summary.failIfPending(task.Name, "task job timed out or cancelled")
+			reportTaskFrame(p, summary, cb, task.Name)
+			return
 		case <-time.After(pollInterval):
 		}
-		key := client.ObjectKey{Name: p.Name, Namespace: ns}
-		if err := direct.Get(ctx, key, pr); err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.Printf("execmode: poll PipelineRun: %v", err)
+		current, err := clientset.BatchV1().Jobs(ns).Get(deadlineCtx, job.Name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				summary.failIfPending(task.Name, "task job disappeared before reporting a verdict")
+				reportTaskFrame(p, summary, cb, task.Name)
+				return
 			}
 			continue
 		}
-		switch pr.Status.Phase {
-		case sdpv1alpha1.PipelineRunSucceeded, sdpv1alpha1.PipelineRunFailed, sdpv1alpha1.PipelineRunCancelled:
-			// The reconciler's FIFO sender may still be flushing; give it a
-			// beat, then re-assert the terminal frame so the hub absorbs the
-			// state even if the last reconcile frame was dropped.
-			time.Sleep(2 * time.Second)
-			frame := statusFromCR(&p, pr)
-			if err := cb.Send(sdpv1alpha1.MessageStatusUpdate, frame); err != nil {
-				log.Printf("execmode: terminal re-assert failed (non-fatal): %v", err)
-			}
-			if pr.Status.Phase != sdpv1alpha1.PipelineRunSucceeded {
-				return fmt.Errorf("run finished in phase %s", pr.Status.Phase)
-			}
-			return nil
+		if current.Status.Succeeded > 0 {
+			summary.succeed(task.Name)
+			reportTaskFrame(p, summary, cb, task.Name)
+			return
 		}
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			return fmt.Errorf("run exceeded timeoutSeconds=%d", p.Spec.TimeoutSeconds)
+		if current.Status.Failed > 0 {
+			summary.failIfPending(task.Name, fmt.Sprintf("task job failed (%d)", current.Status.Failed))
+			reportTaskFrame(p, summary, cb, task.Name)
+			return
 		}
 	}
 }
 
-// ensureCRDs applies the embedded CRD manifests idempotently: create is
-// tolerated as AlreadyExists (then updated once to keep spec versions fresh
-// on older targets); every other error fails the Job so the hub's retry
-// budget reschedules.
-func ensureCRDs(ctx context.Context, cfg *rest.Config) error {
-	dyn, err := dynamic.NewForConfig(cfg)
-	if err != nil {
-		return fmt.Errorf("dynamic client: %w", err)
+func reportTaskFrame(p sdpv1alpha1.ApplyPipelineRunPayload, summary *runSummary, cb *CallbackClient, task string) {
+	phase := sdpv1alpha1.PipelineRunRunning
+	if summary.failedAny() {
+		phase = sdpv1alpha1.PipelineRunFailed
 	}
-	entries, err := crdFS.ReadDir("crds")
+	if err := cb.Send(sdpv1alpha1.MessageStatusUpdate, summary.statusFrame(p, phase, summary.messageFor(task))); err != nil {
+		log.Printf("execmode: task status report for %q failed: %v", task, err)
+	}
+}
+
+// syntheticTaskRun gives JobBuilder the same TaskRun shape the controller used
+// to construct from a CR — without ever writing that CR to the target cluster.
+func syntheticTaskRun(p sdpv1alpha1.ApplyPipelineRunPayload, ns string, task sdpv1alpha1.PipelineTaskSpec) *sdpv1alpha1.TaskRun {
+	repo := task.Repo
+	if repo == nil {
+		repo = p.Spec.Repo
+	}
+	return &sdpv1alpha1.TaskRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      taskJobName(p, task),
+			Namespace: ns,
+		},
+		Spec: sdpv1alpha1.TaskRunSpec{
+			PipelineRunRef:     p.Name,
+			TaskName:           task.Name,
+			Type:               task.Type,
+			Image:              task.Image,
+			ScriptPath:         task.ScriptPath,
+			ScriptArgs:         task.ScriptArgs,
+			Command:            task.Command,
+			Args:               task.Args,
+			Repo:               repo,
+			Produces:           task.Produces,
+			Consumes:           task.Consumes,
+			Namespace:          ns,
+			ServiceAccountName: p.Spec.ServiceAccountName,
+			RetryPolicy:        task.RetryPolicy,
+			TimeoutSeconds:     task.TimeoutSeconds,
+			ReleaseSpec:        task.ReleaseSpec,
+			// Canary is hub-owned in S3; the task Job runs the plain release.
+			RolloutSpec: nil,
+			Params:      p.Spec.Params,
+			Privileged:  task.Privileged,
+			HubRunID:    p.RunID,
+			HubRunToken: p.RunToken,
+		},
+	}
+}
+
+func taskJobName(p sdpv1alpha1.ApplyPipelineRunPayload, task sdpv1alpha1.PipelineTaskSpec) string {
+	seed := p.RunID
+	if len(seed) > 8 {
+		seed = seed[:8]
+	}
+	return fmt.Sprintf("sdp-task-%s-%s", seed, sanitizeName(task.Name))
+}
+
+func sanitizeName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	for strings.Contains(out, "--") {
+		out = strings.ReplaceAll(out, "--", "-")
+	}
+	if out == "" {
+		return "task"
+	}
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+func ensureHubCAConfigMap(ctx context.Context, clientset kubernetes.Interface, ns, bundle string) error {
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: executor.HubCAConfigMapName, Namespace: ns},
+		Data:       map[string]string{executor.HubCAKey: bundle},
+	}
+	_, err := clientset.CoreV1().ConfigMaps(ns).Get(ctx, executor.HubCAConfigMapName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = clientset.CoreV1().ConfigMaps(ns).Create(ctx, cm, metav1.CreateOptions{})
+		return err
+	}
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
-		raw, err := crdFS.ReadFile("crds/" + e.Name())
-		if err != nil {
-			return err
-		}
-		obj := &unstructured.Unstructured{}
-		if err := yaml.Unmarshal(raw, &obj.Object); err != nil {
-			return fmt.Errorf("parse %s: %w", e.Name(), err)
-		}
-		_, err = dyn.Resource(crdGVR).Create(ctx, obj, emptyCreateOpts())
-		if err == nil {
-			log.Printf("execmode: CRD %s created", obj.GetName())
-			continue
-		}
-		if apierrors.IsAlreadyExists(err) {
-			_, err = dyn.Resource(crdGVR).Update(ctx, obj, emptyUpdateOpts())
-			if err == nil {
-				log.Printf("execmode: CRD %s updated", obj.GetName())
-				continue
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("apply %s: %w", e.Name(), err)
-		}
-	}
-	return nil
-}
-
-func statusFromCR(p *sdpv1alpha1.ApplyPipelineRunPayload, pr *sdpv1alpha1.PipelineRun) *sdpv1alpha1.StatusUpdatePayload {
-	tasks := make([]sdpv1alpha1.TaskRunStatusSummary, 0, len(pr.Status.Tasks))
-	tasks = append(tasks, pr.Status.Tasks...)
-	msg := pr.Status.Message
-	if msg == "" {
-		msg = "terminal phase asserted by exec container"
-	}
-	return &sdpv1alpha1.StatusUpdatePayload{
-		TargetID:             p.RunID, // hub overwrites identity from the token's run
-		PipelineRunName:      p.Name,
-		PipelineRunNamespace: p.Namespace,
-		Phase:                pr.Status.Phase,
-		Message:              msg,
-		Tasks:                tasks,
-	}
-}
-
-func execScheme() *runtime.Scheme {
-	s := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(s)
-	_ = sdpv1alpha1.AddToScheme(s)
-	return s
-}
-
-func emptyCreateOpts() metav1.CreateOptions { return metav1.CreateOptions{} }
-
-func emptyUpdateOpts() metav1.UpdateOptions { return metav1.UpdateOptions{} }
-
-func envTargetID() string { return os.Getenv("SDP_TARGET_ID") }
-
-func mustMarshalApply(p *sdpv1alpha1.ApplyPipelineRunPayload) []byte {
-	raw, err := json.Marshal(p)
-	if err != nil {
-		panic(fmt.Sprintf("execmode: marshal payload: %v", err)) // in-memory struct, cannot fail
-	}
-	return raw
+	_, err = clientset.CoreV1().ConfigMaps(ns).Update(ctx, cm, metav1.UpdateOptions{})
+	return err
 }

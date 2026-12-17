@@ -53,6 +53,9 @@ type ApplyPipelineRunPayload struct {
 	// definitions that produced this run are reconstructable later
 	// (see C-03 — "trigger-time snapshot 固化").
 	PublishVersion string `json:"publishVersion,omitempty"`
+	// ResumeFrom lists tasks already Succeeded in earlier segments. The exec
+	// segment coordinator seeds them as done and skips their execution.
+	ResumeFrom []string `json:"resumeFrom,omitempty"`
 }
 
 // RolloutAction is the operator command carried by RolloutControlPayload.

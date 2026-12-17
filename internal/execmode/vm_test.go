@@ -46,12 +46,13 @@ func scriptTaskName(script string) string {
 	return ""
 }
 
-func vmFixture(tasks []sdpv1alpha1.PipelineTaskSpec) (*vmExec, *fakeSSHRunner) {
+func vmFixture(tasks []sdpv1alpha1.PipelineTaskSpec, resumeFrom ...string) (*vmExec, *fakeSSHRunner) {
 	m := &connMaterial{
 		Payload: sdpv1alpha1.ApplyPipelineRunPayload{
-			Name:  "pr-1",
-			RunID: "run-1",
-			Spec:  sdpv1alpha1.PipelineRunSpec{Tasks: tasks},
+			Name:       "pr-1",
+			RunID:      "run-1",
+			ResumeFrom: resumeFrom,
+			Spec:       sdpv1alpha1.PipelineRunSpec{Tasks: tasks},
 		},
 		SSHHosts: []SSHHost{{Host: "10.0.0.5", Port: 22, User: "root"}},
 	}
@@ -71,7 +72,8 @@ func TestVM_ExitCodeZeroSucceeds(t *testing.T) {
 	v, fake := vmFixture([]sdpv1alpha1.PipelineTaskSpec{
 		{Name: "build", Type: sdpv1alpha1.TaskTypeBuild, Command: []string{"make", "all"}},
 	})
-	require.NoError(t, v.run(context.Background()))
+	_, err := v.run(context.Background())
+	require.NoError(t, err)
 	require.Equal(t, []string{"build"}, fake.calls)
 	require.Equal(t, sdpv1alpha1.TaskRunSucceeded, summaryPhase(v, "build"))
 }
@@ -81,7 +83,8 @@ func TestVM_NonZeroExitFailsWithCode(t *testing.T) {
 		{Name: "test", Type: sdpv1alpha1.TaskTypeTest, Command: []string{"make", "test"}},
 	})
 	fake.codes["test"] = 2 // design §6 gate 2: exit 2 -> failed, code in message
-	require.NoError(t, v.run(context.Background()))
+	_, err := v.run(context.Background())
+	require.NoError(t, err)
 	ph, msg := summaryPhaseMessage(v, "test")
 	require.Equal(t, sdpv1alpha1.TaskRunFailed, ph)
 	require.Contains(t, msg, "2")
@@ -94,28 +97,43 @@ func TestVM_DependencyOrderAndFailureSkip(t *testing.T) {
 		{Name: "smoke", Type: sdpv1alpha1.TaskTypeTest, DependsOn: []string{"deploy"}, Command: []string{"smoke"}},
 	})
 	fake.codes["build"] = 1 // build fails -> deploy/smoke must never reach ssh
-	require.NoError(t, v.run(context.Background()))
+	_, err := v.run(context.Background())
+	require.NoError(t, err)
 	require.Equal(t, []string{"build"}, fake.calls)
 	require.Equal(t, sdpv1alpha1.TaskRunFailed, summaryPhase(v, "deploy"))
 	require.Equal(t, sdpv1alpha1.TaskRunFailed, summaryPhase(v, "smoke"))
 }
 
-func TestVM_ApprovalExplicitlyFails(t *testing.T) {
+func TestVM_ApprovalGatePausesSegment(t *testing.T) {
 	v, fake := vmFixture([]sdpv1alpha1.PipelineTaskSpec{
 		{Name: "gate", Type: sdpv1alpha1.TaskTypeApproval, Command: []string{"noop"}},
 	})
-	require.NoError(t, v.run(context.Background()))
-	ph, msg := summaryPhaseMessage(v, "gate")
-	require.Equal(t, sdpv1alpha1.TaskRunFailed, ph)
-	require.Contains(t, msg, "Approval")
+	paused, err := v.run(context.Background())
+	require.NoError(t, err)
+	require.True(t, paused, "approval gate pauses the segment for hub-side decision")
+	ph, _ := summaryPhaseMessage(v, "gate")
+	require.Equal(t, sdpv1alpha1.TaskRunPending, ph)
 	require.Empty(t, fake.calls) // never reached ssh
+}
+
+func TestVM_ResumeFromSkipsCompletedTasks(t *testing.T) {
+	v, fake := vmFixture([]sdpv1alpha1.PipelineTaskSpec{
+		{Name: "build", Type: sdpv1alpha1.TaskTypeBuild, Command: []string{"build"}},
+		{Name: "test", Type: sdpv1alpha1.TaskTypeTest, DependsOn: []string{"build"}, Command: []string{"test"}},
+	}, "build")
+	paused, err := v.run(context.Background())
+	require.NoError(t, err)
+	require.False(t, paused)
+	require.Equal(t, []string{"test"}, fake.calls, "completed task must not be re-executed")
+	require.Equal(t, sdpv1alpha1.TaskRunSucceeded, summaryPhase(v, "build"))
 }
 
 func TestVM_ScriptPathWithoutRepoRejected(t *testing.T) {
 	v, fake := vmFixture([]sdpv1alpha1.PipelineTaskSpec{
 		{Name: "s", Type: sdpv1alpha1.TaskTypeBuild, ScriptPath: "build.sh"},
 	})
-	require.NoError(t, v.run(context.Background()))
+	_, err := v.run(context.Background())
+	require.NoError(t, err)
 	ph, msg := summaryPhaseMessage(v, "s")
 	require.Equal(t, sdpv1alpha1.TaskRunFailed, ph)
 	require.Contains(t, msg, "repo source")
@@ -130,7 +148,8 @@ func TestVM_ScriptPathWithRepoClonesThenRuns(t *testing.T) {
 			ScriptPath: "ci/build.sh", ScriptArgs: []string{"beta"},
 		},
 	})
-	require.NoError(t, v.run(context.Background()))
+	_, err := v.run(context.Background())
+	require.NoError(t, err)
 	require.Len(t, fake.calls, 1)
 	script := lastScript(v, "build")
 	require.Contains(t, script, "git clone")
@@ -144,7 +163,8 @@ func TestVM_SerialStageRunsOneAtATime(t *testing.T) {
 		{Name: "a", Type: sdpv1alpha1.TaskTypeBuild, ExecutionMode: sdpv1alpha1.ExecutionModeSerial, Command: []string{"a"}},
 		{Name: "b", Type: sdpv1alpha1.TaskTypeBuild, ExecutionMode: sdpv1alpha1.ExecutionModeSerial, Command: []string{"b"}},
 	})
-	require.NoError(t, v.run(context.Background()))
+	_, err := v.run(context.Background())
+	require.NoError(t, err)
 	require.Len(t, fake.calls, 2)
 	require.Equal(t, "a", fake.calls[0])
 	require.Equal(t, "b", fake.calls[1])

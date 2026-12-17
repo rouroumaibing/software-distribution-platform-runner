@@ -53,20 +53,24 @@ func newVMExec(m *connMaterial, cb *CallbackClient) *vmExec {
 		cb:       cb,
 		runner:   &cryptoSSHRunner{},
 		workRoot: fmt.Sprintf("/tmp/sdp-exec-%s", m.Payload.RunID),
-		summary:  newTaskSummary(m.Payload.Spec.Tasks),
+		summary:  newTaskSummary(m.Payload.Spec.Tasks, m.Payload.ResumeFrom...),
 		scripts:  map[string]string{},
 	}
 }
 
-func (v *vmExec) run(ctx context.Context) error {
+// run executes the segment and reports progress. paused=true means the segment
+// stopped at an approval gate: no terminal Succeeded frame is sent, because
+// the hub owns the gate and will enqueue the resume segment after a decision.
+func (v *vmExec) run(ctx context.Context) (bool, error) {
 	p := v.material.Payload
 	summary := v.summary
+	paused := false
 
 	// Topological walk of the already-resolved DAG (spec.tasks is complete
 	// per RUNNER-INHUB §3.5 — execution never reorders, it only obeys
 	// dependsOn). Siblings run in parallel unless ExecutionModeSerial.
 	for {
-		batch, err := nextReady(p.Spec.Tasks, summary)
+		batch, gatePaused, err := nextReady(p.Spec.Tasks, summary)
 		if err != nil {
 			// Unreachable upstream: mark remaining tasks failed.
 			for _, t := range p.Spec.Tasks {
@@ -75,6 +79,7 @@ func (v *vmExec) run(ctx context.Context) error {
 			break
 		}
 		if len(batch) == 0 {
+			paused = gatePaused
 			break
 		}
 		serial := len(batch) > 1 && batch[0].ExecutionMode == sdpv1alpha1.ExecutionModeSerial
@@ -100,10 +105,15 @@ func (v *vmExec) run(ctx context.Context) error {
 	}
 
 	phase := sdpv1alpha1.PipelineRunSucceeded
+	msg := "run complete"
 	if v.summary.failedAny() {
 		phase = sdpv1alpha1.PipelineRunFailed
+		msg = "segment failed"
+	} else if paused {
+		phase = sdpv1alpha1.PipelineRunRunning
+		msg = "paused at approval gate"
 	}
-	return v.cb.Send(sdpv1alpha1.MessageStatusUpdate, v.summary.statusFrame(p, phase, "run complete"))
+	return paused, v.cb.Send(sdpv1alpha1.MessageStatusUpdate, v.summary.statusFrame(p, phase, msg))
 }
 
 // execTask runs one task's script over ssh and records the verdict. A
@@ -256,10 +266,21 @@ type runSummary struct {
 	message map[string]string
 }
 
-func newTaskSummary(tasks []sdpv1alpha1.PipelineTaskSpec) *runSummary {
+// newTaskSummary seeds every task Pending except names in resumeFrom, which
+// the hub has already marked Succeeded in an earlier segment. Those tasks are
+// reported back as Succeeded but never executed again.
+func newTaskSummary(tasks []sdpv1alpha1.PipelineTaskSpec, resumeFrom ...string) *runSummary {
+	done := map[string]bool{}
+	for _, name := range resumeFrom {
+		done[name] = true
+	}
 	s := &runSummary{state: map[string]sdpv1alpha1.TaskRunPhase{}, message: map[string]string{}}
 	for _, t := range tasks {
-		s.state[t.Name] = sdpv1alpha1.TaskRunPending
+		if done[t.Name] {
+			s.state[t.Name] = sdpv1alpha1.TaskRunSucceeded
+		} else {
+			s.state[t.Name] = sdpv1alpha1.TaskRunPending
+		}
 	}
 	return s
 }
@@ -308,13 +329,16 @@ func (s *runSummary) messageFor(name string) string {
 }
 
 // nextReady returns tasks whose dependencies are all satisfied and that are
-// still pending — the ready set of the current topological level. An error
-// signals a pending task whose upstream has already failed (dead branch).
-func nextReady(tasks []sdpv1alpha1.PipelineTaskSpec, s *runSummary) ([]sdpv1alpha1.PipelineTaskSpec, error) {
+// still pending — the ready set of the current topological level. Approval
+// tasks are never executed by a segment: when one becomes the frontier the
+// segment pauses (hub owns the gate). An error signals a pending task whose
+// upstream has already failed (dead branch).
+func nextReady(tasks []sdpv1alpha1.PipelineTaskSpec, s *runSummary) ([]sdpv1alpha1.PipelineTaskSpec, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ready []sdpv1alpha1.PipelineTaskSpec
 	var deadEnd error
+	paused := false
 	for _, t := range tasks {
 		ph := s.state[t.Name]
 		if ph != sdpv1alpha1.TaskRunPending {
@@ -330,15 +354,22 @@ func nextReady(tasks []sdpv1alpha1.PipelineTaskSpec, s *runSummary) ([]sdpv1alph
 				blocked = true
 			}
 		}
-		if !blocked && deadEnd == nil {
+		if blocked {
+			continue
+		}
+		if t.Type == sdpv1alpha1.TaskTypeApproval {
+			paused = true
+			continue
+		}
+		if deadEnd == nil {
 			s.state[t.Name] = sdpv1alpha1.TaskRunRunning
 			ready = append(ready, t)
 		}
 	}
 	if deadEnd != nil {
-		return nil, deadEnd
+		return nil, false, deadEnd
 	}
-	return ready, nil
+	return ready, paused, nil
 }
 
 func (s *runSummary) statusFrame(p sdpv1alpha1.ApplyPipelineRunPayload, phase sdpv1alpha1.PipelineRunPhase, msg string) *sdpv1alpha1.StatusUpdatePayload {
