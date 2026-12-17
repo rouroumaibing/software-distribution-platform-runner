@@ -21,6 +21,7 @@ import (
 	"github.com/rouroumaibing/software-distribution-platform-runner/internal/agentops"
 	"github.com/rouroumaibing/software-distribution-platform-runner/internal/controller"
 	"github.com/rouroumaibing/software-distribution-platform-runner/internal/dispatch"
+	"github.com/rouroumaibing/software-distribution-platform-runner/internal/execmode"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/connector"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/executor"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/logging"
@@ -50,6 +51,15 @@ func main() {
 	// reconciler 日志（不 SetLogger 会被 delegating logger 静默丢弃，2026-09-26
 	// 排查 ensureRunRBAC 卡点时实测：错误完全不可见）。
 	logging.Init()
+
+	// Exec 模式（RUNNER-INHUB §3.4）：hub 内置 executor 把本镜像拉进一次性
+	// Job（不再部署 runner 常驻目标环境）。容器读任务级 Secret 的 payload 与
+	// 连接材料，执行 DAG 后经 https exec-callback 上报，退出码即结论。
+	// 与常驻模式互斥：设置了 SDP_EXEC_MODE=true 就不再起 manager/connector。
+	if os.Getenv("SDP_EXEC_MODE") == "true" {
+		os.Exit(execmode.Run())
+	}
+
 	if !logging.SetControllerLogger() {
 		// text 模式：zap dev 接管 reconciler 日志（不 SetLogger 会被
 		// delegating logger 静默丢弃，2026-09-26 排查 ensureRunRBAC 卡点时

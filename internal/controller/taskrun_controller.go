@@ -23,7 +23,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	sdpv1alpha1 "github.com/rouroumaibing/software-distribution-platform-runner/api/v1alpha1"
-	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/connector"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/executor"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/logstream"
 	"github.com/rouroumaibing/software-distribution-platform-runner/pkg/metrics"
@@ -34,8 +33,9 @@ type TaskRunReconciler struct {
 	JobBuilder *executor.JobBuilder
 
 	// Conn, when set, streams live pod logs back to the Hub (B-02). Nil in
-	// unit tests / standalone CRD demos.
-	Conn *connector.Client
+	// unit tests / standalone CRD demos. Narrowed to HubConn so exec mode
+	// can plug the HTTPS callback transport (RUNNER-INHUB §3.4).
+	Conn HubConn
 	// Clientset is the typed K8s client used to tail pod logs (the
 	// controller-runtime client can't stream logs). Nil disables streaming.
 	Clientset kubernetes.Interface
@@ -304,7 +304,7 @@ func (r *TaskRunReconciler) applyRerunIntent(ctx context.Context, tr *sdpv1alpha
 }
 
 // connLogSender adapts connector.Client to logstream.Sender (B-02).
-type connLogSender struct{ conn *connector.Client }
+type connLogSender struct{ conn HubConn }
 
 func (s connLogSender) SendLogChunk(p sdpv1alpha1.LogChunkPayload) error {
 	return s.conn.Send(sdpv1alpha1.MessageLogChunk, p)

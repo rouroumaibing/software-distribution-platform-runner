@@ -29,9 +29,11 @@ type PipelineRunReconciler struct {
 	client.Client
 
 	// Conn, when set, lets the reconciler stream status updates back to the
-	// Hub over the long connection. Left nil in unit tests / when the runner
-	// is started without a Hub (e.g. a pure in-cluster CRD demo).
-	Conn *connector.Client
+	// Hub. Left nil in unit tests / when the runner is started without a
+	// Hub (e.g. a pure in-cluster CRD demo). Narrowed to HubConn so the
+	// exec-mode callback transport (internal/execmode) satisfies the same
+	// seam over HTTPS instead of the gateway WebSocket (RUNNER-INHUB §3.4).
+	Conn HubConn
 
 	// TargetName is this Runner's identity, copied into status reports so
 	// the Hub can attribute the update (the Hub ultimately keys on the
@@ -498,6 +500,14 @@ var skipNameValidation = true
 // back to the Hub. connector.Client satisfies it; a test double can capture
 // payloads without a live WebSocket.
 type statusSender interface {
+	Send(t sdpv1alpha1.MessageType, payload any) error
+}
+
+// HubConn is the hub-facing send seam every reconciler reports through.
+// Two implementations exist: connector.Client (gateway WebSocket track) and
+// the exec-mode callback client (internal/execmode, HTTPS reflux — the
+// in-hub executor's Job containers report through it; RUNNER-INHUB §3.4/§5).
+type HubConn interface {
 	Send(t sdpv1alpha1.MessageType, payload any) error
 }
 
