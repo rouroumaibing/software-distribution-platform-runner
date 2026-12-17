@@ -162,10 +162,11 @@ func (v *vmExec) execTask(ctx context.Context, task sdpv1alpha1.PipelineTaskSpec
 // buildScript renders the temporary script for one task. vm tasks are
 // command/script based: ScriptPath implies a repo checkout (git clone into
 // the task workdir first); Command/Args run directly. Approval gates are
-// CR-based and have no vm form — failing explicitly, never silently passing.
+// hub-owned and have no vm form — failing explicitly if one ever reaches the
+// script builder (nextReady normally pauses the segment before this point).
 func (v *vmExec) buildScript(task sdpv1alpha1.PipelineTaskSpec) (string, error) {
 	if task.Type == sdpv1alpha1.TaskTypeApproval {
-		return "", fmt.Errorf("approval tasks have no vm execution form (CR-based gate); pipeline %q uses an Approval stage on a vm target",
+		return "", fmt.Errorf("approval tasks have no vm execution form (hub-owned gate); pipeline %q uses an Approval stage on a vm target",
 			v.material.Payload.Name)
 	}
 	var sb strings.Builder
